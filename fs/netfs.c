@@ -21,6 +21,7 @@
 #include "util/list.h"
 #include "util/sync.h"
 #include "misc.h"
+#include "platform/platform.h"
 
 #define NETFS_MAGIC 0x6e657466 // "netf"
 
@@ -117,7 +118,7 @@ static int call_begin(struct host_call *c, const char *op, const char *path) {
     // goes through host.cancel instead.
     sigset_t usr1;
     sigemptyset(&usr1);
-    sigaddset(&usr1, SIGUSR1);
+    sigaddset(&usr1, platform_interrupt_signal());
     pthread_sigmask(SIG_BLOCK, &usr1, &c->old_mask);
     if (current == NULL)
         return 0;

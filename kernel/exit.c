@@ -14,6 +14,7 @@
 #include "kernel/ptrace.h"
 #include "fs/fd.h"
 #include "fs/tty.h"
+#include "platform/platform.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 #endif
@@ -387,7 +388,7 @@ noreturn void do_exit_group(int status) {
                         still_alive++;
                         cpu_poke(&task->cpu);
                         if (task->thread)
-                            pthread_kill(task->thread, SIGUSR1);
+                            pthread_kill(task->thread, platform_interrupt_signal());
                     }
                 }
                 unlock(&group->lock);

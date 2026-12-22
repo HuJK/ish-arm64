@@ -8,6 +8,7 @@ struct fs_info *fs_info_new() {
     fs->refcount = 1;
     fs->umask = 0;
     fs->pwd = fs->root = NULL;
+    fs->chrooted = false;
     lock_init(&fs->lock);
     return fs;
 }
@@ -17,6 +18,7 @@ struct fs_info *fs_info_copy(struct fs_info *fs) {
     new_fs->umask = fs->umask;
     new_fs->pwd = fd_retain(fs->pwd);
     new_fs->root = fd_retain(fs->root);
+    new_fs->chrooted = fs->chrooted;
     return new_fs;
 }
 

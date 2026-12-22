@@ -6,6 +6,7 @@
 #include "fs/sock.h"
 #include "kernel/task.h"
 #include "util/list.h"
+#include "platform/platform.h"
 extern const struct fd_ops socket_fdops;
 
 static lock_t sockrestart_lock = LOCK_INITIALIZER;
@@ -116,7 +117,7 @@ thank_u_next:
     struct task *task;
     list_for_each_entry(&listen_tasks, task, sockrestart.listen) {
         task->sockrestart.punt = true;
-        pthread_kill(task->thread, SIGUSR1);
+        pthread_kill(task->thread, platform_interrupt_signal());
     }
     unlock(&sockrestart_lock);
 }

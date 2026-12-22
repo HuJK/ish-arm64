@@ -8,6 +8,19 @@
 
 #include "gadgets.h"
 
+// w8 = ish_host_sha512. ELF goes through the GOT, which also links when
+// libish ends up in a shared library.
+.macro load_host_sha512
+#if __APPLE__
+    adrp x8, NAME(ish_host_sha512)@PAGE
+    ldrb w8, [x8, NAME(ish_host_sha512)@PAGEOFF]
+#else
+    adrp x8, :got:NAME(ish_host_sha512)
+    ldr x8, [x8, :got_lo12:NAME(ish_host_sha512)]
+    ldrb w8, [x8]
+#endif
+.endm
+
 .text
 
 /*
@@ -367,8 +380,7 @@
     // Execute native SHA512SU0 instruction
     // SHA512SU0 V0.2D, V1.2D
     // A11/A12 hosts have no SHA512 instructions (FEAT_SHA512): software
-    adrp x8, NAME(ish_host_sha512)@PAGE
-    ldrb w8, [x8, NAME(ish_host_sha512)@PAGEOFF]
+    load_host_sha512
     cbz w8, sha512su0_soft
     .inst 0xcec08020         // sha512su0 v0.2d, v1.2d
 
@@ -422,8 +434,7 @@ sha512su0_soft:
     // Execute native SHA512SU1 instruction
     // SHA512SU1 V0.2D, V1.2D, V2.2D
     // A11/A12 hosts have no SHA512 instructions (FEAT_SHA512): software
-    adrp x8, NAME(ish_host_sha512)@PAGE
-    ldrb w8, [x8, NAME(ish_host_sha512)@PAGEOFF]
+    load_host_sha512
     cbz w8, sha512su1_soft
     .inst 0xce628820         // sha512su1 v0.2d, v1.2d, v2.2d
 
@@ -478,8 +489,7 @@ sha512su1_soft:
     // Execute native SHA512H instruction
     // SHA512H Qd, Qn, Vm.2D -> SHA512H Q0, Q1, V2.2D
     // A11/A12 hosts have no SHA512 instructions (FEAT_SHA512): software
-    adrp x8, NAME(ish_host_sha512)@PAGE
-    ldrb w8, [x8, NAME(ish_host_sha512)@PAGEOFF]
+    load_host_sha512
     cbz w8, sha512h_soft
     .inst 0xce628020         // sha512h q0, q1, v2.2d
 
@@ -534,8 +544,7 @@ sha512h_soft:
     // Execute native SHA512H2 instruction
     // SHA512H2 Q0, Q1, V2.2D
     // A11/A12 hosts have no SHA512 instructions (FEAT_SHA512): software
-    adrp x8, NAME(ish_host_sha512)@PAGE
-    ldrb w8, [x8, NAME(ish_host_sha512)@PAGEOFF]
+    load_host_sha512
     cbz w8, sha512h2_soft
     .inst 0xce628420         // sha512h2 q0, q1, v2.2d
 

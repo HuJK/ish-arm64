@@ -7,7 +7,12 @@
 #include <sys/un.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#if defined(__APPLE__)
 #include <net/if_dl.h>
+#else
+#include <sys/ioctl.h>
+#include <linux/if_packet.h>
+#endif
 #include "kernel/calls.h"
 #include "fs/fd.h"
 #include "fs/inode.h"
@@ -715,6 +720,19 @@ static int sockaddr_write(addr_t sockaddr_addr, void *sockaddr, uint_t buffer_le
     return 0;
 }
 
+int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len) = NULL;
+
+static int sock_policy(struct fd *sock, enum sock_policy_op op, const void *addr, socklen_t len) {
+    int (*hook)(enum sock_policy_op, int, const struct sockaddr *, socklen_t) =
+        __atomic_load_n(&sock_policy_hook, __ATOMIC_ACQUIRE);
+    if (hook == NULL || addr == NULL || len < sizeof(sa_family_t))
+        return 0;
+    int family = ((const struct sockaddr *) addr)->sa_family;
+    if (family != AF_INET && family != AF_INET6)
+        return 0;
+    return hook(op, sock->socket.type, addr, len);
+}
+
 int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     STRACE("bind(%d, 0x%x, %d)", sock_fd, sockaddr_addr, sockaddr_len);
     struct fd *sock = sock_getfd(sock_fd);
@@ -733,6 +751,10 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     struct sockaddr_max_ sockaddr;
     struct inode_data *inode = NULL;
     int err = sockaddr_read_bind(sockaddr_addr, &sockaddr, &sockaddr_len, sock);
+    if (err < 0)
+        return err;
+    // AF_INET and AF_INET6 only, which sockaddr_read_bind keeps no reference for.
+    err = sock_policy(sock, SOCK_POLICY_BIND, &sockaddr, sockaddr_len);
     if (err < 0)
         return err;
 
@@ -785,6 +807,9 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     }
     struct sockaddr_max_ sockaddr;
     int err = sockaddr_read(sockaddr_addr, &sockaddr, &sockaddr_len);
+    if (err < 0)
+        return err;
+    err = sock_policy(sock, SOCK_POLICY_CONNECT, &sockaddr, sockaddr_len);
     if (err < 0)
         return err;
 
@@ -1149,6 +1174,9 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
     struct sockaddr_max_ sockaddr;
     if (sockaddr_addr) {
         err = sockaddr_read(sockaddr_addr, &sockaddr, &sockaddr_len);
+        if (err < 0)
+            goto error;
+        err = sock_policy(sock, SOCK_POLICY_SEND, &sockaddr, sockaddr_len);
         if (err < 0)
             goto error;
     }
@@ -1757,6 +1785,9 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct sockaddr_max_ msg_name;
     if (msg_fake.msg_name != 0) {
         int err = sockaddr_read(msg_fake.msg_name, &msg_name, &msg_fake.msg_namelen);
+        if (err < 0)
+            return err;
+        err = sock_policy(sock, SOCK_POLICY_SEND, &msg_name, msg_fake.msg_namelen);
         if (err < 0)
             return err;
         msg.msg_name = &msg_name;
@@ -2489,8 +2520,10 @@ static int sock_ifconf(struct ifconf_ *ifc) {
 static int sock_ifreq(int cmd, struct ifreq_ *req) {
     char name[sizeof(req->name) + 1] = {};
     memcpy(name, req->name, sizeof(req->name));
+#if defined(__APPLE__)
     if (strcmp(name, "lo") == 0)
         strcpy(name, "lo0");
+#endif
     if (cmd == SIOCGIFINDEX_) {
         unsigned index = if_nametoindex(name);
         if (index == 0)
@@ -2509,6 +2542,7 @@ static int sock_ifreq(int cmd, struct ifreq_ *req) {
         if (cmd == SIOCGIFFLAGS_) {   // on every entry; not every interface has an AF_LINK one
             req->flags = ifflags_from_host(ifa->ifa_flags);
             err = 0;
+#if defined(__APPLE__)
         } else if (family == AF_LINK) {
             struct sockaddr_dl *dl = (struct sockaddr_dl *) ifa->ifa_addr;
             struct if_data *data = ifa->ifa_data;
@@ -2525,6 +2559,31 @@ static int sock_ifreq(int cmd, struct ifreq_ *req) {
                     memcpy(req->addr.data, LLADDR(dl), 6);
                 err = 0;
             }
+#else
+        } else if (family == AF_PACKET) {
+            // A Linux host has the same ioctls; its MTU is not in getifaddrs().
+            struct sockaddr_ll *ll = (struct sockaddr_ll *) ifa->ifa_addr;
+            if (cmd == SIOCGIFMTU_) {
+                struct ifreq host_req = {};
+                strncpy(host_req.ifr_name, name, sizeof(host_req.ifr_name) - 1);
+                int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+                if (s >= 0 && ioctl(s, SIOCGIFMTU, &host_req) == 0) {
+                    req->ivalue = host_req.ifr_mtu;
+                    err = 0;
+                }
+                if (s >= 0)
+                    close(s);
+            } else if (cmd == SIOCGIFTXQLEN_) {
+                req->ivalue = 1000;
+                err = 0;
+            } else if (cmd == SIOCGIFHWADDR_) {
+                memset(&req->addr, 0, sizeof(req->addr));
+                req->addr.family = ll->sll_hatype;
+                if (ll->sll_halen == 6)
+                    memcpy(req->addr.data, ll->sll_addr, 6);
+                err = 0;
+            }
+#endif
         } else if (family == AF_INET) {
             const struct sockaddr *sa = NULL;
             if (cmd == SIOCGIFADDR_)

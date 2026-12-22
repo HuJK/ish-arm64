@@ -205,6 +205,13 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
     task->vfork = NULL;
     if (stack != 0)
         CPU_SP(task->cpu) = stack;
+    // The alternate signal stack was copied with the task. A thread in the same
+    // memory starts without one, or two threads would run handlers on the same
+    // stack; fork and vfork children keep the parent's.
+    if ((flags & (CLONE_VM_ | CLONE_VFORK_)) == CLONE_VM_) {
+        task->altstack = 0;
+        task->altstack_size = 0;
+    }
 
     int err;
     struct mm *mm = task->mm;

@@ -10,6 +10,7 @@
 #include "kernel/vdso.h"
 #include "kernel/diag.h"
 #include "emu/interrupt.h"
+#include "platform/platform.h"
 
 #if is_gcc(9)
 #pragma GCC diagnostic ignored "-Waddress-of-packed-member"
@@ -19,8 +20,8 @@
 int xsave_extra = 0;
 int fxsave_extra = 0;
 static void sigmask_set(sigset_t_ set);
-static void altstack_to_user(struct sighand *sighand, struct stack_t_ *user_stack);
-static bool is_on_altstack(addr_t sp, struct sighand *sighand);
+static void altstack_to_user(struct task *task, struct stack_t_ *user_stack);
+static bool is_on_altstack(addr_t sp, struct task *task);
 
 static int signal_is_blockable(int sig) {
     return sig != SIGKILL_ && sig != SIGSTOP_;
@@ -90,7 +91,7 @@ static void deliver_signal_unlocked(struct task *task, int sig, struct siginfo_ 
         // the kernel would not restart (design §2-②, Q11).
         bool netfs_cancel = atomic_load_explicit(&task->netfs_call, memory_order_acquire) != 0 &&
             (sig == SIGKILL_ || signal_action(task->sighand, sig) == SIGNAL_KILL);
-        pthread_kill(task->thread, SIGUSR1);
+        pthread_kill(task->thread, platform_interrupt_signal());
 
         // wake up any pthread condition waiters
         // actual madness, I hope to god it's correct
@@ -400,7 +401,7 @@ static void setup_rt_sigframe(struct siginfo_ *info, struct rt_sigframe_ *frame)
     frame->info = *info;
     frame->uc.flags = 0;
     frame->uc.link = 0;
-    altstack_to_user(current->sighand, &frame->uc.stack);
+    altstack_to_user(current, &frame->uc.stack);
     setup_sigcontext(&frame->uc.mcontext, &current->cpu);
     frame->uc.sigmask = current->blocked;
 
@@ -581,9 +582,9 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     // on the altstack made sp fall outside those bounds, so the handler took
     // the bail path and never parked — the GC suspender then re-signalled
     // forever (the claude-cli startup deadlock).
-    if ((action->flags & SA_ONSTACK_) && sighand->altstack &&
-            !is_on_altstack(sp, sighand)) {
-        sp = sighand->altstack + sighand->altstack_size;
+    if ((action->flags & SA_ONSTACK_) && current->altstack &&
+            !is_on_altstack(sp, current)) {
+        sp = current->altstack + current->altstack_size;
     }
     if (xsave_extra) {
         // do as the kernel does
@@ -805,10 +806,10 @@ int64_t sys_rt_sigreturn() {
 
     lock(&current->sighand->lock);
     // FIXME this duplicates logic from sys_sigaltstack
-    if (!is_on_altstack(sp, current->sighand) &&
+    if (!is_on_altstack(sp, current) &&
             frame.uc.stack.size >= MINSIGSTKSZ_) {
-        current->sighand->altstack = frame.uc.stack.stack;
-        current->sighand->altstack_size = frame.uc.stack.size;
+        current->altstack = frame.uc.stack.stack;
+        current->altstack_size = frame.uc.stack.size;
     }
     sigmask_set(frame.uc.sigmask);
     unlock(&current->sighand->lock);
@@ -1008,62 +1009,53 @@ int_t sys_rt_sigpending(addr_t set_addr, dword_t size) {
     return user_put_sigset(set_addr, size, pending);
 }
 
-static bool is_on_altstack(addr_t sp, struct sighand *sighand) {
-    return sp > sighand->altstack && sp <= sighand->altstack + sighand->altstack_size;
+static bool is_on_altstack(addr_t sp, struct task *task) {
+    return sp > task->altstack && sp <= task->altstack + task->altstack_size;
 }
 
-static void altstack_to_user(struct sighand *sighand, struct stack_t_ *user_stack) {
-    user_stack->stack = sighand->altstack;
-    user_stack->size = sighand->altstack_size;
+static void altstack_to_user(struct task *task, struct stack_t_ *user_stack) {
+    user_stack->stack = task->altstack;
+    user_stack->size = task->altstack_size;
     user_stack->flags = 0;
-    if (sighand->altstack == 0)
+    if (task->altstack == 0)
         user_stack->flags |= SS_DISABLE_;
 #if defined(GUEST_ARM64)
-    if (is_on_altstack(current->cpu.sp, sighand))
+    if (is_on_altstack(current->cpu.sp, task))
 #else
-    if (is_on_altstack(current->cpu.esp, sighand))
+    if (is_on_altstack(current->cpu.esp, task))
 #endif
         user_stack->flags |= SS_ONSTACK_;
 }
 
 dword_t sys_sigaltstack(addr_t ss_addr, addr_t old_ss_addr) {
     STRACE("sigaltstack(0x%x, 0x%x)", ss_addr, old_ss_addr);
-    struct sighand *sighand = current->sighand;
-    lock(&sighand->lock);
+    // Per thread, and only the thread itself comes here: no lock.
     if (old_ss_addr != 0) {
         struct stack_t_ old_ss;
-        altstack_to_user(sighand, &old_ss);
-        if (user_put(old_ss_addr, old_ss)) {
-            unlock(&sighand->lock);
+        altstack_to_user(current, &old_ss);
+        if (user_put(old_ss_addr, old_ss))
             return _EFAULT;
-        }
     }
     if (ss_addr != 0) {
 #if defined(GUEST_ARM64)
-        if (is_on_altstack(current->cpu.sp, sighand)) {
+        if (is_on_altstack(current->cpu.sp, current))
 #else
-        if (is_on_altstack(current->cpu.esp, sighand)) {
+        if (is_on_altstack(current->cpu.esp, current))
 #endif
-            unlock(&sighand->lock);
             return _EPERM;
-        }
         struct stack_t_ ss;
-        if (user_get(ss_addr, ss)) {
-            unlock(&sighand->lock);
+        if (user_get(ss_addr, ss))
             return _EFAULT;
-        }
         if (ss.flags & SS_DISABLE_) {
-            sighand->altstack = 0;
+            current->altstack = 0;
+            current->altstack_size = 0;
         } else {
-            if (ss.size < MINSIGSTKSZ_) {
-                unlock(&sighand->lock);
+            if (ss.size < MINSIGSTKSZ_)
                 return _ENOMEM;
-            }
-            sighand->altstack = ss.stack;
-            sighand->altstack_size = ss.size;
+            current->altstack = ss.stack;
+            current->altstack_size = ss.size;
         }
     }
-    unlock(&sighand->lock);
     return 0;
 }
 

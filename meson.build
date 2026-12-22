@@ -1786,6 +1786,7 @@ if get_option('kernel') == 'ish'
         'util/fchdir.c',
         'util/signpost.c',
 
+        'platform/posix.c',
         'platform/' + host_machine.system() + '.c',
     ]
 
@@ -1811,6 +1812,11 @@ if get_option('kernel') == 'ish'
             error('-Dcli_aot needs -Djit=true (the images register with the JIT runtime)')
         endif
         executable('ish', ['main.c'] + files(cli_aot), dependencies: ish)
+
+        # Host-side checks of platform/ (tests/platform); runs no guest code.
+        platform_test = executable('platform_test', 'tests/platform/platform_test.c',
+            dependencies: ish, build_by_default: false)
+        test('platform', platform_test)
     endif
 
 elif get_option('kernel') == 'linux'

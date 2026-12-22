@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,15 +7,15 @@
 #include "util/signpost.h"
 #include <termios.h>
 #include <unistd.h>
-#include <mach/mach.h>
 #include <pthread.h>
-#include <sys/sysctl.h>   // [T-ish-cli-memory-governor] hw.memsize
 #include "kernel/calls.h"
 #include "kernel/mm.h"    // [T-ish-cli-memory-governor] ish_set_memory_status
 #include "kernel/task.h"
 #include "emu/cpu.h"
 #include "emu/tlb.h"
 #include "fs/xnet.h"
+#include "platform/platform.h"
+#include "platform/host_context_aarch64.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
 #undef ISH_INTERNAL
@@ -93,13 +94,13 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
 #endif
 
         // _cpu is in x1 — pointer to cpu_state within fiber_frame
-        uint64_t cpu_ptr = uc->uc_mcontext->__ss.__x[1];
+        uint64_t cpu_ptr = host_ctx_aarch64_reg(uc, 1);
 
         // Reconstruct guest segfault_addr from registers.
         // x7 = _addr (host pointer = data_minus_addr + guest_addr)
         // x10 may hold data_minus_addr from TLB lookup (but only on TLB HIT path)
-        uint64_t x7 = uc->uc_mcontext->__ss.__x[7];
-        uint64_t x10 = uc->uc_mcontext->__ss.__x[10];
+        uint64_t x7 = host_ctx_aarch64_reg(uc, 7);
+        uint64_t x10 = host_ctx_aarch64_reg(uc, 10);
         uint64_t guest_addr = (x7 - x10) & 0xffffffffffffULL;
 
         // Store diagnostic info for handle_interrupt to read
@@ -109,7 +110,7 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
         jit_crash_count++;
 
         // Determine read/write from host ESR. Bit 6 (WnR): 0=read, 1=write.
-        uint64_t esr = uc->uc_mcontext->__es.__esr;
+        uint64_t esr = host_ctx_aarch64_esr(uc);
         int was_write = (esr & 0x40) != 0;
 
         // Write crash info directly to cpu_state via _cpu pointer.
@@ -125,10 +126,10 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
         // Restore SP to the value saved by fiber_enter, so fiber_exit
         // can correctly pop the callee-saved register frame.
         uint64_t exit_sp = *(uint64_t *)(cpu_ptr + CRASH_LOCAL_jit_exit_sp);
-        uc->uc_mcontext->__ss.__sp = exit_sp;
+        host_ctx_aarch64_set_sp(uc, exit_sp);
 
         // Redirect execution to crash trampoline (returns INT_JIT_CRASH)
-        uc->uc_mcontext->__ss.__pc = (uint64_t)jit_crash_trampoline;
+        host_ctx_aarch64_set_pc(uc, (uint64_t)jit_crash_trampoline);
 
         // Unblock signal so it can fire again on next crash
         sigset_t unblock;
@@ -164,14 +165,14 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     write(STDERR_FILENO, buf, len);
 #ifdef __aarch64__
     len = snprintf(buf, sizeof(buf),
-        "pc:  0x%llx\nlr:  0x%llx\nsp:  0x%llx\n"
-        "x0:  0x%llx\nx1:  0x%llx\nx2:  0x%llx\n"
-        "x7:  0x%llx\nx28: 0x%llx\n",
-        uc->uc_mcontext->__ss.__pc, uc->uc_mcontext->__ss.__lr,
-        uc->uc_mcontext->__ss.__sp,
-        uc->uc_mcontext->__ss.__x[0], uc->uc_mcontext->__ss.__x[1],
-        uc->uc_mcontext->__ss.__x[2],
-        uc->uc_mcontext->__ss.__x[7], uc->uc_mcontext->__ss.__x[28]);
+        "pc:  0x%" PRIx64 "\nlr:  0x%" PRIx64 "\nsp:  0x%" PRIx64 "\n"
+        "x0:  0x%" PRIx64 "\nx1:  0x%" PRIx64 "\nx2:  0x%" PRIx64 "\n"
+        "x7:  0x%" PRIx64 "\nx28: 0x%" PRIx64 "\n",
+        host_ctx_aarch64_pc(uc), host_ctx_aarch64_lr(uc),
+        host_ctx_aarch64_sp(uc),
+        host_ctx_aarch64_reg(uc, 0), host_ctx_aarch64_reg(uc, 1),
+        host_ctx_aarch64_reg(uc, 2),
+        host_ctx_aarch64_reg(uc, 7), host_ctx_aarch64_reg(uc, 28));
     write(STDERR_FILENO, buf, len);
 #endif
     void *bt[20];
@@ -396,27 +397,11 @@ void *poll_fn(void *arg) {
 //   * a 250ms dispatch timer would drag libdispatch into a build that does not
 //     otherwise need it, so this is a plain detached pthread on the same
 //     cadence. The kernel's >2s staleness rule still fails closed if it dies.
-static uint64_t ish_cli_phys_footprint(void) {
-    task_vm_info_data_t info;
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
-        return 0;
-    return (uint64_t) info.phys_footprint;
-}
-
-static uint64_t ish_cli_host_ram(void) {
-    // hw.memsize is the machine's physical RAM; on a CLI host that is the only
-    // honest ceiling available (no per-process allowance exists).
-    uint64_t bytes = 0;
-    size_t len = sizeof(bytes);
-    if (sysctlbyname("hw.memsize", &bytes, &len, NULL, 0) != 0)
-        return 0;
-    return bytes;
-}
-
 static void ish_cli_memory_governor_tick(void) {
-    uint64_t ram = ish_cli_host_ram();
-    uint64_t footprint = ish_cli_phys_footprint();
+    // The machine's physical RAM: on a CLI host that is the only honest
+    // ceiling available (no per-process allowance exists).
+    uint64_t ram = platform_host_ram();
+    uint64_t footprint = platform_phys_footprint();
     if (ram == 0 || footprint == 0)
         return; // couldn't measure — staleness rule handles a dead feed
     // Leave a slice of RAM to the rest of the system rather than letting the

@@ -336,6 +336,17 @@ static inline int sock_level_to_real(int fake) {
 
 extern const char *sock_tmp_prefix;
 
+// The embedding app's socket policy (its firewall): asked before a guest
+// connects, binds or sends to an AF_INET or AF_INET6 address, which is already
+// the host's sockaddr. Returns 0 to allow or a negative Linux errno to refuse.
+// NULL (the default) allows everything. current is the calling task.
+enum sock_policy_op {
+    SOCK_POLICY_CONNECT,
+    SOCK_POLICY_BIND,
+    SOCK_POLICY_SEND,
+};
+extern int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len);
+
 struct tcp_info_ {
     uint8_t state;
     uint8_t ca_state;

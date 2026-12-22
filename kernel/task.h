@@ -24,6 +24,9 @@ struct task {
     struct tgroup *group; // immutable
     struct list group_links;
     pid_t_ pid, tgid; // immutable
+    // The host's container (a sandbox the embedding app started, see fs/sock.h
+    // sock_policy_hook); 0 for none. Copied on fork with the rest of the task.
+    int container;
     uid_t_ uid, gid;
     uid_t_ euid, egid;
     uid_t_ suid, sgid;
@@ -39,6 +42,11 @@ struct task {
 
     // locked by sighand->lock
     struct sighand *sighand;
+    // The alternate signal stack (sigaltstack). Each thread has its own: threads
+    // that share a sighand still run their handlers on separate stacks. Only
+    // the thread itself reads and writes it. 0 for none.
+    addr_t altstack;
+    dword_t altstack_size;
     sigset_t_ blocked;
     sigset_t_ pending;
     sigset_t_ waiting; // if nonzero, an ongoing call to sigtimedwait is waiting on these

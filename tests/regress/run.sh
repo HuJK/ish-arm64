@@ -142,6 +142,22 @@ else
     # the kernel able to fork. On a fast idle host the safety valve rarely
     # leaks anything, so this passing here is necessary, not sufficient; the
     # leak path itself is exercised on a loaded device (see README).
+    # The alternate signal stack is the thread's, not the process's.
+    echo
+    echo "########## alternate signal stack per thread ##########"
+    if "$CC_GUEST" -static -O1 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_altstack_thread" \
+            tests/regress/regress_altstack_thread.c; then
+        if out=$("$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_altstack_thread 2>&1) && [ "$(grep -c ': ok$' <<<"$out")" = 4 ]; then
+            echo "PASS altstack per thread"
+        else
+            echo "FAIL altstack per thread: $out"
+            status=1
+        fi
+        rm -f "$GUEST_ROOT/tmp/regress_altstack_thread"
+    else
+        echo "failed to build regress_altstack_thread" >&2
+        status=1
+    fi
     # A SIGSEGV handled by the guest at the same pc must keep being delivered
     # (HotSpot null checks): 258+ used to kill the process.
     echo

@@ -131,7 +131,11 @@ static void path_cache_set(const char *full_path, int flags, const char *normali
     unlock(&path_cache_lock);
 }
 
-static int __path_normalize(const char *at_path, const char *path, char *out, int flags, int levels) {
+// `root` is the caller's root (chroot) as a path from the real root, or NULL
+// for the real root itself: ".." stops there, and a symlink to an absolute
+// path starts again there instead of at the real root.
+static int __path_normalize(const char *root, const char *at_path, const char *path, char *out, int flags, int levels) {
+    size_t floor = root != NULL ? strlen(root) : 0;
     // you must choose one
     if (flags & N_SYMLINK_FOLLOW)
         assert(!(flags & N_SYMLINK_NOFOLLOW));
@@ -176,8 +180,9 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                     p++;
                 continue;
             } else if (p[1] == '.' && (p[2] == '\0' || p[2] == '/')) {
-                // double dot path component, delete the last component
-                if (o != out) {
+                // double dot path component, delete the last component,
+                // never one of the root's
+                if (o - out > (ptrdiff_t) floor) {
                     do {
                         o--;
                         n++;
@@ -232,15 +237,22 @@ static int __path_normalize(const char *at_path, const char *path, char *out, in
                 // readlink does not null terminate
                 c[res] = '\0';
                 // if we should restart from the root, copy down
-                if (*c == '/')
-                    memmove(out, c, strlen(c) + 1);
                 char *expanded_path = possible_symlink;
+                if (*c == '/') {
+                    if (floor + strlen(c) + 1 > MAX_PATH)
+                        return _ENAMETOOLONG;
+                    memmove(out + floor, c, strlen(c) + 1);
+                    if (floor > 0)
+                        memcpy(out, root, floor);
+                }
+                if (strlen(out) + 1 + strlen(p) + 1 > MAX_PATH)
+                    return _ENAMETOOLONG;
                 strcpy(expanded_path, out);
                 if (strcmp(p, "") != 0) {
                     strcat(expanded_path, "/");
                     strcat(expanded_path, p);
                 }
-                return __path_normalize(NULL, expanded_path, out, flags, levels + 1);
+                return __path_normalize(root, NULL, expanded_path, out, flags, levels + 1);
             }
 
             // if there's a slash after this component, ensure that if it
@@ -275,11 +287,14 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
 
     // start with root or cwd, depending on whether it starts with a slash
     lock(&current->fs->lock);
+    struct fd *root = current->fs->root;
+    bool chrooted = current->fs->chrooted;
     if (path[0] == '/')
-        at = current->fs->root;
+        at = root;
     else if (at == AT_PWD)
         at = current->fs->pwd;
     unlock(&current->fs->lock);
+
 
     char at_path[MAX_PATH];
     if (at != NULL) {
@@ -287,6 +302,18 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
         if (err < 0)
             return err;
         assert(path_is_normalized(at_path));
+    }
+
+    // A chroot: the root's own path from the real root.
+    char root_path[MAX_PATH];
+    const char *root_floor = NULL;
+    if (chrooted && root != NULL) {
+        if (at == root)
+            strcpy(root_path, at_path);
+        else if (generic_getpath(root, root_path) < 0)
+            return _ENOENT;
+        if (strcmp(root_path, "/") != 0)
+            root_floor = root_path;
     }
 
     // Build full input path for cache lookup
@@ -297,6 +324,12 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
         strncpy(full_input, path, MAX_PATH - 1);
         full_input[MAX_PATH - 1] = '\0';
     }
+    // The same path can mean another file under a chroot ("..", absolute links).
+    if (root_floor != NULL) {
+        char keyed[MAX_PATH];
+        snprintf(keyed, MAX_PATH, "%s\x01%s", root_floor, full_input);
+        strcpy(full_input, keyed);
+    }
 
     // Snapshot the generation BEFORE looking up or walking: a mutation that
     // lands during the walk bumps past it, so the result we then store is
@@ -305,7 +338,7 @@ int path_normalize(struct fd *at, const char *path, char *out, int flags) {
     if (path_cache_get(full_input, flags, out, gen) == 0)
         return 0;
 
-    int result = __path_normalize(at != NULL ? at_path : NULL, path, out, flags, 0);
+    int result = __path_normalize(root_floor, at != NULL ? at_path : NULL, path, out, flags, 0);
 
     // Only successful results are cached; an error must be re-derived.
     if (result == 0)

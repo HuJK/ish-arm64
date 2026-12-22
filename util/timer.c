@@ -6,6 +6,7 @@
 #include "misc.h"
 #include "kernel/diag.h"
 #include "kernel/errno.h"
+#include "platform/platform.h"
 
 // [INV-261109-03] Set by timer_thread around the callback.
 static __thread struct timer *firing;
@@ -47,7 +48,7 @@ void timer_free(struct timer *timer) {
     timer->active = false;
     if (timer->thread_running) {
         timer->dead = true;
-        pthread_kill(timer->thread, SIGUSR1);
+        pthread_kill(timer->thread, platform_interrupt_signal());
         unlock(&timer->lock);
     } else {
         unlock(&timer->lock);
@@ -61,7 +62,7 @@ static void *timer_thread(void *param) {
     // which the creating thread may have had blocked (see task_thread).
     sigset_t wake;
     sigemptyset(&wake);
-    sigaddset(&wake, SIGUSR1);
+    sigaddset(&wake, platform_interrupt_signal());
     pthread_sigmask(SIG_UNBLOCK, &wake, NULL);
     lock(&timer->lock);
     while (true) {
@@ -111,7 +112,7 @@ int timer_set(struct timer *timer, struct timer_spec spec, struct timer_spec *ol
     timer->interval = spec.interval;
     timer->active = !timespec_is_zero(spec.value);
     if (timer->thread_running) {
-        pthread_kill(timer->thread, SIGUSR1);
+        pthread_kill(timer->thread, platform_interrupt_signal());
     } else if (timer->active) {
         timer->thread_running = true;
         ish_diag_add(DIAG_TIMER_THREADS_LIVE, 1);   // [FIX-261031-04] ended in timer_thread

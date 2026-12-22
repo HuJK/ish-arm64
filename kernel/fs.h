@@ -16,6 +16,8 @@ struct fs_info {
     mode_t_ umask;
     struct fd *pwd;
     struct fd *root;
+    // root is not the real root (chroot): path lookups stay under it.
+    bool chrooted;
     lock_t lock;
 };
 struct fs_info *fs_info_new(void);

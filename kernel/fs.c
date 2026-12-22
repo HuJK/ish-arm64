@@ -887,6 +887,7 @@ dword_t sys_chroot(addr_t path_addr) {
     lock(&current->fs->lock);
     fd_close(current->fs->root);
     current->fs->root = dir;
+    current->fs->chrooted = true;
     unlock(&current->fs->lock);
     return 0;
 }

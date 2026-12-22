@@ -10,6 +10,7 @@
 #include "kernel/calls.h"
 #include "kernel/init.h"
 #include "kernel/personality.h"
+#include "platform/platform.h"
 
 int mount_root(const struct fs_ops *fs, const char *source) {
     char source_realpath[MAX_PATH + 1];
@@ -27,8 +28,8 @@ static void establish_signal_handlers() {
     sigact.sa_handler = sigusr1_handler;
     sigact.sa_flags = 0;
     sigemptyset(&sigact.sa_mask);
-    sigaddset(&sigact.sa_mask, SIGUSR1);
-    sigaction(SIGUSR1, &sigact, NULL);
+    sigaddset(&sigact.sa_mask, platform_interrupt_signal());
+    sigaction(platform_interrupt_signal(), &sigact, NULL);
     signal(SIGPIPE, SIG_IGN);
 }
 

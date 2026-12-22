@@ -1,4 +1,5 @@
 // [FEAT-261027-15] See diag.h.
+#define _GNU_SOURCE   // pthread_getname_np in glibc
 #if __APPLE__
 #include <execinfo.h>
 #endif

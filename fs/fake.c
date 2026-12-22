@@ -26,6 +26,7 @@
 #include "fs/dev.h"
 #include "fs/inode.h"
 #include "fs/real.h"
+#include "platform/platform.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
 
@@ -790,12 +791,12 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         fake_stat->gid = 0;
         fake_stat->size = host_stat.st_size;
         fake_stat->blocks = host_stat.st_blocks;
-        fake_stat->mtime = host_stat.st_mtimespec.tv_sec;
-        fake_stat->mtime_nsec = host_stat.st_mtimespec.tv_nsec;
-        fake_stat->atime = host_stat.st_atimespec.tv_sec;
-        fake_stat->atime_nsec = host_stat.st_atimespec.tv_nsec;
-        fake_stat->ctime = host_stat.st_ctimespec.tv_sec;
-        fake_stat->ctime_nsec = host_stat.st_ctimespec.tv_nsec;
+        fake_stat->mtime = host_stat.PLATFORM_ST_MTIM.tv_sec;
+        fake_stat->mtime_nsec = host_stat.PLATFORM_ST_MTIM.tv_nsec;
+        fake_stat->atime = host_stat.PLATFORM_ST_ATIM.tv_sec;
+        fake_stat->atime_nsec = host_stat.PLATFORM_ST_ATIM.tv_nsec;
+        fake_stat->ctime = host_stat.PLATFORM_ST_CTIM.tv_sec;
+        fake_stat->ctime_nsec = host_stat.PLATFORM_ST_CTIM.tv_nsec;
         ISH_SIGNPOST_SCOPE_END(fs, "fakefs_stat", _fs_spid);
         return 0;
     }
@@ -838,9 +839,9 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         /* Copy basic fields from real stat */
         fake_stat->size = real_stat.st_size;
         fake_stat->nlink = real_stat.st_nlink;
-        fake_stat->atime = real_stat.st_atimespec.tv_sec;
-        fake_stat->mtime = real_stat.st_mtimespec.tv_sec;
-        fake_stat->ctime = real_stat.st_ctimespec.tv_sec;
+        fake_stat->atime = real_stat.PLATFORM_ST_ATIM.tv_sec;
+        fake_stat->mtime = real_stat.PLATFORM_ST_MTIM.tv_sec;
+        fake_stat->ctime = real_stat.PLATFORM_ST_CTIM.tv_sec;
         err = 0;
     } else {
         err = realfs.stat(mount, path, fake_stat);
@@ -1187,7 +1188,7 @@ static int create_relative_symlink(int root_fd, const char *host_link,
     /* Get the absolute path of root_fd (F_GETPATH resolves symlinks,
      * e.g. /var -> /private/var on iOS) */
     char root_abs[PATH_MAX];
-    if (fcntl(root_fd, F_GETPATH, root_abs) != 0) {
+    if (platform_fd_get_path(root_fd, root_abs, sizeof(root_abs)) != 0) {
         fprintf(stderr, "create_relative_symlink: F_GETPATH failed\n");
         /* Fall back to absolute symlink */
         return symlinkat(host_path, root_fd, host_link);
@@ -1263,7 +1264,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
     /* Log root_fd info for context */
     {
         char fd_path[PATH_MAX];
-        if (fcntl(g_fakefs_mount->root_fd, F_GETPATH, fd_path) == 0) {
+        if (platform_fd_get_path(g_fakefs_mount->root_fd, fd_path, sizeof(fd_path)) == 0) {
             fprintf(stderr, "fakefs_bind_mount: root_fd=%d path=\"%s\"\n",
                     g_fakefs_mount->root_fd, fd_path);
         } else {

@@ -27,6 +27,7 @@ static struct mmu_ops mem_mmu_ops;
 
 #include "kernel/mm.h"
 #include "emu/tlb.h"
+#include "platform/platform.h"
 
 
 #ifdef GUEST_ARM64
@@ -1480,7 +1481,7 @@ int mem_segv_reason(struct mem *mem, addr_t addr) {
 
 size_t real_page_size;
 __attribute__((constructor)) static void get_real_page_size() {
-    real_page_size = sysconf(_SC_PAGESIZE);
+    real_page_size = platform_page_size();
 }
 
 void mem_coredump(struct mem *mem, const char *file) {
