@@ -1208,6 +1208,8 @@ static int kill_group(pid_t_ pgid, dword_t sig) {
     struct tgroup *tgroup;
     int err = _EPERM;
     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
+        if (!task_seen(tgroup->leader))
+            continue;
         int kill_err = kill_process(tgroup->leader, sig);
         // killing a group should return an error only if no process can be signaled
         if (err == _EPERM)
@@ -1219,7 +1221,7 @@ static int kill_group(pid_t_ pgid, dword_t sig) {
 static int kill_everything(dword_t sig) {
     int err = _EPERM;
     for (int i = 2; i < MAX_PID; i++) {
-        struct task *task = pid_get_task(i);
+        struct task *task = pid_get_task_seen(i);
         if (task == NULL || task == current || !task_is_leader(task))
             continue;
         int kill_err = kill_process(task, sig);
@@ -1244,7 +1246,7 @@ static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid, bool thread) {
     } else if (pid < 0) {
         err = kill_group(-pid, sig);
     } else {
-        struct task *task = pid_get_task(pid);
+        struct task *task = pid_get_task_seen(pid);
         if (task == NULL) {
             unlock(&pids_lock);
             return _ESRCH;

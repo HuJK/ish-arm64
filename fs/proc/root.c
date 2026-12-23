@@ -111,7 +111,33 @@ static void proc_print_escaped(struct proc_data *buf, const char *str) {
     *(at_start) = false; \
 } while (0)
 
+// What a container sees mounted: what is under its root, by the paths it knows, and nothing of
+// where it is on the host.
+static int proc_show_container_mounts(struct proc_data *buf) {
+    char root[MAX_PATH];
+    lock(&current->fs->lock);
+    int err = generic_getpath(current->fs->root, root);
+    unlock(&current->fs->lock);
+    if (err < 0)
+        return err;
+    size_t len = strcmp(root, "/") == 0 ? 0 : strlen(root);
+    proc_printf(buf, "root / fake rw 0 0\n");
+    lock(&mounts_lock);
+    struct mount *mount;
+    list_for_each_entry(&mounts, mount, mounts) {
+        if (strncmp(mount->point, root, len) != 0 || mount->point[len] != '/')
+            continue;
+        proc_printf(buf, "%s ", mount->fs->name);
+        proc_print_escaped(buf, mount->point + len);
+        proc_printf(buf, " %s %s 0 0\n", mount->fs->name, mount->flags & MS_READONLY_ ? "ro" : "rw");
+    }
+    unlock(&mounts_lock);
+    return 0;
+}
+
 static int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    if (current->container != 0)
+        return proc_show_container_mounts(buf);
     struct mount *mount;
     list_for_each_entry(&mounts, mount, mounts) {
         const char *point = mount->point;
@@ -158,6 +184,9 @@ struct proc_dir_entry proc_root_entries[] = {
 #define PROC_ROOT_LEN sizeof(proc_root_entries)/sizeof(proc_root_entries[0])
 
 static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
+    // The host's own switches and paths are not a container's.
+    if (*index < PROC_ROOT_LEN && current->container != 0 && strcmp(proc_root_entries[*index].name, "ish") == 0)
+        (*index)++;
     if (*index < PROC_ROOT_LEN) {
         *next_entry = (struct proc_entry) {&proc_root_entries[*index], *index, NULL, NULL, 0, 0};
         (*index)++;
@@ -169,7 +198,7 @@ static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *i
         lock(&pids_lock);
         do {
             pid++;
-        } while (pid <= MAX_PID && pid_get_task(pid) == NULL);
+        } while (pid <= MAX_PID && pid_get_task_seen(pid) == NULL);
         unlock(&pids_lock);
         if (pid > MAX_PID)
             return false;

@@ -1,6 +1,7 @@
 #ifndef FD_H
 #define FD_H
 #include <dirent.h>
+#include <netinet/in.h>
 #include "kernel/memory.h"
 #include "util/list.h"
 #include "util/sync.h"
@@ -82,6 +83,12 @@ struct fd {
             // A datagram socket that sent through the entry's UDP relay (or
             // connect()ed to a destination that does), NULL otherwise.
             struct xnet_udp *xudp;
+            // Set by bind() to a fixed port: what comes in is shown to
+            // sock_policy_hook (fs/sock.h).
+            bool policy_receives;
+            // The name server the guest asked for last, while the app's
+            // answers in its place (sock_set_dns_relay); family 0 for none.
+            struct sockaddr_in6 dns_peer;
             cond_t unix_got_peer;
             // Queue of struct scm for sending file descriptors
             // locked by fd->lock

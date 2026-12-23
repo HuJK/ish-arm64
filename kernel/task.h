@@ -295,6 +295,10 @@ extern lock_t pids_lock;
 struct pid *pid_get(dword_t pid);
 struct task *pid_get_task(dword_t pid);
 struct task *pid_get_task_zombie(dword_t id); // don't return null if the task exists as a zombie
+// The task a guest names, or finds in /proc: one in a host's container (task->container) only
+// knows of its own container's.
+bool task_seen(struct task *task);
+struct task *pid_get_task_seen(dword_t id);
 
 #define MAX_PID (1 << 15) // oughta be enough
 

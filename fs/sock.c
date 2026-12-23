@@ -366,6 +366,8 @@ static fd_t sock_fd_create(int sock_fd, int domain, int type, int protocol) {
     fd->socket.type = type & SOCKET_TYPE_MASK;
     fd->socket.protocol = protocol;
     fd->socket.netlink_peer_fd = -1; // [STAGE-0 PROBE] only netlink sets this
+    fd->socket.policy_receives = false;
+    memset(&fd->socket.dns_peer, 0, sizeof(fd->socket.dns_peer));
     if (domain == AF_LOCAL_) {
         cond_init(&fd->socket.unix_got_peer);
         list_init(&fd->socket.unix_scm);
@@ -429,8 +431,147 @@ static inline bool sock_xudp_send(struct fd *sock) {
              __atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL);
 }
 
+int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len, int host_fd) = NULL;
+
+static int sock_policy(struct fd *sock, enum sock_policy_op op, const void *addr, socklen_t len) {
+    int (*hook)(enum sock_policy_op, int, const struct sockaddr *, socklen_t, int) =
+        __atomic_load_n(&sock_policy_hook, __ATOMIC_ACQUIRE);
+    if (hook == NULL || addr == NULL || len < sizeof(sa_family_t))
+        return 0;
+    int family = ((const struct sockaddr *) addr)->sa_family;
+    if (family != AF_INET && family != AF_INET6)
+        return 0;
+    return hook(op, sock->socket.type, addr, len, sock->real_fd);
+}
+
+// The app's name server (fs/sock.h), its four ports in one word.
+static uint64_t dns_relay;
+
+void sock_set_dns_relay(struct sock_dns_relay relay) {
+    uint64_t packed = (uint64_t) relay.udp4 | (uint64_t) relay.udp6 << 16 |
+        (uint64_t) relay.tcp4 << 32 | (uint64_t) relay.tcp6 << 48;
+    __atomic_store_n(&dns_relay, packed, __ATOMIC_RELEASE);
+}
+
+// Turns a destination on port 53 into the app's name server and remembers it.
+// addr is a struct sockaddr_max_, big enough for either family.
+static void sock_dns_redirect(struct fd *sock, void *addr) {
+    uint64_t relay = __atomic_load_n(&dns_relay, __ATOMIC_ACQUIRE);
+    bool tcp = sock->socket.type == SOCK_STREAM_;
+    if (relay == 0 || (!tcp && sock->socket.type != SOCK_DGRAM_))
+        return;
+    uint16_t port4 = (uint16_t) (relay >> (tcp ? 32 : 0)), port6 = (uint16_t) (relay >> (tcp ? 48 : 16));
+    struct sockaddr_in6 asked = {0};
+    if (((struct sockaddr *) addr)->sa_family == AF_INET) {
+        struct sockaddr_in *in = addr;
+        if (in->sin_port != htons(53) || ntohl(in->sin_addr.s_addr) >> 24 == 127)
+            return;
+        memcpy(&asked, in, sizeof(*in));
+        in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        in->sin_port = htons(port4);
+    } else if (((struct sockaddr *) addr)->sa_family == AF_INET6) {
+        struct sockaddr_in6 *in6 = addr;
+        bool mapped = IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr);
+        if (in6->sin6_port != htons(53) || IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr) ||
+                (mapped && in6->sin6_addr.s6_addr[12] == 127))
+            return;
+        asked = *in6;
+        in6->sin6_scope_id = 0;
+        if (mapped) {
+            static const uint8_t loopback[4] = {127, 0, 0, 1};
+            memcpy(&in6->sin6_addr.s6_addr[12], loopback, 4);
+            in6->sin6_port = htons(port4);
+        } else {
+            in6->sin6_addr = in6addr_loopback;
+            in6->sin6_port = htons(port6);
+        }
+    } else {
+        return;
+    }
+    lock(&sock->lock);
+    sock->socket.dns_peer = asked;
+    unlock(&sock->lock);
+}
+
+// The other way: an address that is the app's name server becomes the one the
+// guest asked. len is the room in, the address's length out.
+static void sock_dns_restore(struct fd *sock, void *addr, socklen_t *len) {
+    if (sock->socket.dns_peer.sin6_family == 0 || addr == NULL || *len < sizeof(struct sockaddr_in))
+        return;
+    uint64_t relay = __atomic_load_n(&dns_relay, __ATOMIC_ACQUIRE);
+    bool tcp = sock->socket.type == SOCK_STREAM_;
+    uint16_t port4 = (uint16_t) (relay >> (tcp ? 32 : 0)), port6 = (uint16_t) (relay >> (tcp ? 48 : 16));
+    bool ours = false;
+    const struct sockaddr_in *in = addr;
+    const struct sockaddr_in6 *in6 = addr;
+    if (in->sin_family == AF_INET)
+        ours = in->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && in->sin_port == htons(port4);
+    else if (in->sin_family == AF_INET6 && *len >= sizeof(*in6))
+        ours = (IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr) && in6->sin6_port == htons(port6)) ||
+            (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr) && in6->sin6_addr.s6_addr[12] == 127 && in6->sin6_port == htons(port4));
+    if (!ours)
+        return;
+    lock(&sock->lock);
+    struct sockaddr_in6 asked = sock->socket.dns_peer;
+    unlock(&sock->lock);
+    socklen_t size = asked.sin6_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+    if (*len < size)
+        return;
+    memcpy(addr, &asked, size);
+    *len = size;
+}
+
+// Whether a datagram socket's incoming addresses matter here: its senders are
+// checked, or its answers come from the app's name server.
+static inline bool sock_filters_datagrams(struct fd *sock) {
+    return sock->socket.type == SOCK_DGRAM_ &&
+        ((sock->socket.policy_receives && __atomic_load_n(&sock_policy_hook, __ATOMIC_ACQUIRE) != NULL) ||
+         sock->socket.dns_peer.sin6_family != 0) &&
+        __atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) == NULL;
+}
+
+// recvmsg() that looks at who sent it. msg_name and msg_namelen work as in
+// recvmsg(), and may be absent.
+static ssize_t sock_filtered_recvmsg(struct fd *sock, struct msghdr *msg, int flags) {
+    void *name = msg->msg_name;
+    socklen_t room = name != NULL ? msg->msg_namelen : 0;
+    size_t control = msg->msg_controllen;
+    for (;;) {
+        struct sockaddr_storage from;
+        msg->msg_name = &from;
+        msg->msg_namelen = sizeof(from);
+        msg->msg_controllen = control;
+        ssize_t res = recvmsg(sock->real_fd, msg, flags);
+        socklen_t length = msg->msg_namelen;
+        msg->msg_name = name;
+        msg->msg_namelen = 0;
+        if (res < 0)
+            return res;
+        if (sock->socket.policy_receives && length > 0 &&
+                sock_policy(sock, SOCK_POLICY_RECEIVE, &from, length) < 0) {
+            // Peeked at, it is still queued.
+            if (flags & MSG_PEEK) {
+                char byte;
+                recv(sock->real_fd, &byte, 1, MSG_DONTWAIT);
+            }
+            continue;
+        }
+        if (length > 0) {
+            if (length > sizeof(from))
+                length = sizeof(from);
+            sock_dns_restore(sock, &from, &length);
+            if (name != NULL)
+                memcpy(name, &from, room < length ? room : length);
+        }
+        msg->msg_namelen = length;
+        return res;
+    }
+}
+
 // Receiving goes through fs/xnet.c only once the socket has used the relay.
 static ssize_t sock_host_recvmsg(struct fd *sock, struct msghdr *msg, int flags) {
+    if (sock_filters_datagrams(sock))
+        return sock_filtered_recvmsg(sock, msg, flags);
     if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
         ssize_t res;
         if (xnet_udp_recvmsg(sock, msg, flags, &res))
@@ -441,6 +582,15 @@ static ssize_t sock_host_recvmsg(struct fd *sock, struct msghdr *msg, int flags)
 
 static ssize_t sock_host_recvfrom(struct fd *sock, void *buf, size_t len, int flags,
         void *addr, socklen_t *addr_len) {
+    if (sock_filters_datagrams(sock)) {
+        struct iovec iov = {buf, len};
+        struct msghdr msg = {.msg_name = addr, .msg_namelen = addr_len != NULL ? *addr_len : 0,
+                .msg_iov = &iov, .msg_iovlen = 1};
+        ssize_t res = sock_filtered_recvmsg(sock, &msg, flags);
+        if (res >= 0 && addr_len != NULL)
+            *addr_len = msg.msg_namelen;
+        return res;
+    }
     if (__atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
         struct iovec iov = {buf, len};
         struct msghdr msg = {.msg_name = addr, .msg_namelen = addr_len != NULL ? *addr_len : 0,
@@ -720,19 +870,6 @@ static int sockaddr_write(addr_t sockaddr_addr, void *sockaddr, uint_t buffer_le
     return 0;
 }
 
-int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len) = NULL;
-
-static int sock_policy(struct fd *sock, enum sock_policy_op op, const void *addr, socklen_t len) {
-    int (*hook)(enum sock_policy_op, int, const struct sockaddr *, socklen_t) =
-        __atomic_load_n(&sock_policy_hook, __ATOMIC_ACQUIRE);
-    if (hook == NULL || addr == NULL || len < sizeof(sa_family_t))
-        return 0;
-    int family = ((const struct sockaddr *) addr)->sa_family;
-    if (family != AF_INET && family != AF_INET6)
-        return 0;
-    return hook(op, sock->socket.type, addr, len);
-}
-
 int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     STRACE("bind(%d, 0x%x, %d)", sock_fd, sockaddr_addr, sockaddr_len);
     struct fd *sock = sock_getfd(sock_fd);
@@ -775,6 +912,10 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
         }
         return errno_map();
     }
+    int family = ((struct sockaddr *) &sockaddr)->sa_family;
+    if (family == AF_INET || family == AF_INET6)
+        sock->socket.policy_receives = (family == AF_INET ? ((struct sockaddr_in *) &sockaddr)->sin_port
+                                                          : ((struct sockaddr_in6 *) &sockaddr)->sin6_port) != 0;
     // On success the inode reference set by sockaddr_read_bind() stays on the fd
     // and is released by the socket destructor. Do NOT overwrite it with the
     // always-NULL local `inode` (doing so leaked the reference on every bind).
@@ -812,6 +953,7 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     err = sock_policy(sock, SOCK_POLICY_CONNECT, &sockaddr, sockaddr_len);
     if (err < 0)
         return err;
+    sock_dns_redirect(sock, &sockaddr);
 
     // Transparent forwarding (fs/xnet.h). Off by default; then this is one
     // load of a flag and one of a NULL pointer.
@@ -887,7 +1029,10 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     }
 
     char sockaddr[sockaddr_len];
+    dword_t sockaddr_room = sockaddr_len;
     int client;
+accept_next:
+    sockaddr_len = sockaddr_room;
     do {
         sockrestart_begin_listen_wait(sock);
         errno = 0;
@@ -898,6 +1043,17 @@ int_t sys_accept(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_addr) {
     } while (sockrestart_should_restart_listen_wait() && errno == EINTR);
     if (client < 0)
         return errno_map();
+    if (sock->socket.domain != AF_LOCAL_) {
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        if (getpeername(client, (void *) &peer, &peer_len) == 0 &&
+                sock_policy(sock, SOCK_POLICY_ACCEPT, &peer, peer_len) < 0) {
+            struct linger reset = {.l_onoff = 1, .l_linger = 0};
+            setsockopt(client, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+            close(client);
+            goto accept_next;
+        }
+    }
 
     if (sockaddr_addr != 0) {
         // [T-ish-host-fd-double-close] Neither failure may leak the accepted
@@ -1081,6 +1237,8 @@ int_t sys_getpeername(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
     int res = getpeername(sock->real_fd, (void *) sockaddr, &sockaddr_len);
     if (res < 0)
         return errno_map();
+    if (sockaddr_len <= sizeof(sockaddr))
+        sock_dns_restore(sock, sockaddr, &sockaddr_len);
 
     int err = sockaddr_write(sockaddr_addr, sockaddr, sizeof(sockaddr), &sockaddr_len);
     if (err < 0)
@@ -1179,6 +1337,7 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
         err = sock_policy(sock, SOCK_POLICY_SEND, &sockaddr, sockaddr_len);
         if (err < 0)
             goto error;
+        sock_dns_redirect(sock, &sockaddr);
     }
 
     if (sock_xudp_send(sock)) {
@@ -1790,6 +1949,7 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         err = sock_policy(sock, SOCK_POLICY_SEND, &msg_name, msg_fake.msg_namelen);
         if (err < 0)
             return err;
+        sock_dns_redirect(sock, &msg_name);
         msg.msg_name = &msg_name;
         msg.msg_namelen = msg_fake.msg_namelen;
     } else {
@@ -2338,7 +2498,7 @@ static ssize_t sock_read(struct fd *fd, void *buf, size_t size) {
     int eintr_count = 0;
     for (;;) {
         ssize_t res;
-        if (__atomic_load_n(&fd->socket.xudp, __ATOMIC_ACQUIRE) != NULL) {
+        if (__atomic_load_n(&fd->socket.xudp, __ATOMIC_ACQUIRE) != NULL || sock_filters_datagrams(fd)) {
             struct iovec iov = {buf, size};
             struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
             res = sock_host_recvmsg(fd, &msg, 0);

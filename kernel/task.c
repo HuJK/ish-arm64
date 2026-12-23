@@ -45,6 +45,15 @@ struct task *pid_get_task(dword_t id) {
     return task;
 }
 
+bool task_seen(struct task *task) {
+    return current == NULL || current->container == 0 || task->container == current->container;
+}
+
+struct task *pid_get_task_seen(dword_t id) {
+    struct task *task = pid_get_task(id);
+    return task != NULL && task_seen(task) ? task : NULL;
+}
+
 struct task *task_create_(struct task *parent) {
     lock(&pids_lock);
     static int cur_pid = 0;

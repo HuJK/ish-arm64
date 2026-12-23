@@ -247,7 +247,7 @@ int_t sys_sched_getaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) 
     STRACE("sched_getaffinity(%d, %d, %#x)", pid, cpusetsize, cpuset_addr);
     if (pid != 0) {
         lock(&pids_lock);
-        struct task *task = pid_get_task(pid);
+        struct task *task = pid_get_task_seen(pid);
         unlock(&pids_lock);
         if (task == NULL)
             return _ESRCH;

@@ -25,7 +25,7 @@ int_t sys_pidfd_open(pid_t_ pid, uint_t flags) {
         return _EINVAL;
 
     lock(&pids_lock);
-    struct task *task = pid_get_task(pid);
+    struct task *task = pid_get_task_seen(pid);
     if (task == NULL) {
         unlock(&pids_lock);
         return _ESRCH;

@@ -457,7 +457,7 @@ int_t sys_timer_create(dword_t clock, addr_t sigevent_addr, addr_t timer_addr) {
 
     if (sigev.method == SIGEV_THREAD_ID_) {
         lock(&pids_lock);
-        if (pid_get_task(sigev.tid) == NULL) {
+        if (pid_get_task_seen(sigev.tid) == NULL) {
             // [FIX-261031-04] Used to return with pids_lock held, after which
             // every fork, kill and wait waited for it forever.
             unlock(&pids_lock);
