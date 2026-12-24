@@ -207,6 +207,7 @@ static inline int sock_flags_from_real(int real) {
 #define SO_REUSEPORT_ 15
 #define SO_PEERCRED_ 17
 #define SO_BINDTODEVICE_ 25
+#define SO_MARK_ 36
 #define SO_TIMESTAMP_ 29
 #define SO_PROTOCOL_ 38
 #define SO_DOMAIN_ 39
@@ -343,7 +344,8 @@ extern const char *sock_tmp_prefix;
 // waiting), and a datagram for a socket bound to a fixed port (refused, it is
 // dropped). Returns 0 to allow or a negative Linux errno to refuse. NULL (the
 // default) allows everything. current is the calling task; host_fd is the
-// socket, the listener's for ACCEPT.
+// socket, the listener's for ACCEPT; mark is what the guest set with SO_MARK
+// (0 without): the embedding app may tell a program's jobs apart by it.
 enum sock_policy_op {
     SOCK_POLICY_CONNECT,
     SOCK_POLICY_BIND,
@@ -351,7 +353,7 @@ enum sock_policy_op {
     SOCK_POLICY_ACCEPT,
     SOCK_POLICY_RECEIVE,
 };
-extern int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len, int host_fd);
+extern int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len, int host_fd, uint32_t mark);
 
 // The embedding app's own name server, on loopback (ports in host order, for
 // UDP and TCP over IPv4 and IPv6). While set, whatever a guest sends or

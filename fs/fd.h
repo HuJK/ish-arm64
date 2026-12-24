@@ -86,6 +86,8 @@ struct fd {
             // Set by bind() to a fixed port: what comes in is shown to
             // sock_policy_hook (fs/sock.h).
             bool policy_receives;
+            // SO_MARK, for sock_policy_hook.
+            uint32_t mark;
             // The name server the guest asked for last, while the app's
             // answers in its place (sock_set_dns_relay); family 0 for none.
             struct sockaddr_in6 dns_peer;

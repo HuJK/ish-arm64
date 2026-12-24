@@ -511,9 +511,8 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         }
 
         // wait for a ready notification
-        list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-            sockrestart_begin_listen_wait(poll_fd->fd);
-        }
+        // Once per wait, not per member: members come and go while it waits.
+        sockrestart_begin_wait();
         unlock(&poll_->lock);
         if (spurious >= POLL_SPIN_GRACE)
             poll_spin_backoff(spurious);
@@ -551,9 +550,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         // post-syscall guard ends the thread.
         if (task_orphaned(current)) {
             lock(&poll_->lock);
-            list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-                sockrestart_end_listen_wait(poll_fd->fd);
-            }
+            sockrestart_end_wait();
             res = _EINTR;
             break;
         }
@@ -574,9 +571,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
         if (err == 0 && wait_timeout == &bounded_timeout) {
             spurious = 0;
             lock(&poll_->lock);
-            list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-                sockrestart_end_listen_wait(poll_fd->fd);
-            }
+            sockrestart_end_wait();
             // Check for group exit so blocking threads unblock promptly
             if (current->group->doing_group_exit) {
                 res = _EINTR;
@@ -633,9 +628,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
             continue;
         }
         lock(&poll_->lock);
-        list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-            sockrestart_end_listen_wait(poll_fd->fd);
-        }
+        sockrestart_end_wait();
 
         if (err < 0) {
             errno = saved_errno;

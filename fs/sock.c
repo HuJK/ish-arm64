@@ -367,6 +367,7 @@ static fd_t sock_fd_create(int sock_fd, int domain, int type, int protocol) {
     fd->socket.protocol = protocol;
     fd->socket.netlink_peer_fd = -1; // [STAGE-0 PROBE] only netlink sets this
     fd->socket.policy_receives = false;
+    fd->socket.mark = 0;
     memset(&fd->socket.dns_peer, 0, sizeof(fd->socket.dns_peer));
     if (domain == AF_LOCAL_) {
         cond_init(&fd->socket.unix_got_peer);
@@ -431,17 +432,17 @@ static inline bool sock_xudp_send(struct fd *sock) {
              __atomic_load_n(&sock->socket.xudp, __ATOMIC_ACQUIRE) != NULL);
 }
 
-int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len, int host_fd) = NULL;
+int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len, int host_fd, uint32_t mark) = NULL;
 
 static int sock_policy(struct fd *sock, enum sock_policy_op op, const void *addr, socklen_t len) {
-    int (*hook)(enum sock_policy_op, int, const struct sockaddr *, socklen_t, int) =
+    int (*hook)(enum sock_policy_op, int, const struct sockaddr *, socklen_t, int, uint32_t) =
         __atomic_load_n(&sock_policy_hook, __ATOMIC_ACQUIRE);
     if (hook == NULL || addr == NULL || len < sizeof(sa_family_t))
         return 0;
     int family = ((const struct sockaddr *) addr)->sa_family;
     if (family != AF_INET && family != AF_INET6)
         return 0;
-    return hook(op, sock->socket.type, addr, len, sock->real_fd);
+    return hook(op, sock->socket.type, addr, len, sock->real_fd, __atomic_load_n(&sock->socket.mark, __ATOMIC_RELAXED));
 }
 
 // The app's name server (fs/sock.h), its four ports in one word.
@@ -916,6 +917,7 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (family == AF_INET || family == AF_INET6)
         sock->socket.policy_receives = (family == AF_INET ? ((struct sockaddr_in *) &sockaddr)->sin_port
                                                           : ((struct sockaddr_in6 *) &sockaddr)->sin6_port) != 0;
+    sockrestart_bound(sock);
     // On success the inode reference set by sockaddr_read_bind() stays on the fd
     // and is released by the socket destructor. Do NOT overwrite it with the
     // always-NULL local `inode` (doing so leaked the reference on every bind).
@@ -954,6 +956,8 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     if (err < 0)
         return err;
     sock_dns_redirect(sock, &sockaddr);
+    // A socket that connects is not one to put back (fs/sockrestart.h).
+    sockrestart_connected(sock);
 
     // Transparent forwarding (fs/xnet.h). Off by default; then this is one
     // load of a flag and one of a NULL pointer.
@@ -1013,7 +1017,7 @@ int_t sys_listen(fd_t sock_fd, int_t backlog) {
     int err = listen(sock->real_fd, backlog);
     if (err < 0)
         return errno_map();
-    sockrestart_begin_listen(sock);
+    sockrestart_begin_listen(sock, backlog);
     return err;
 }
 
@@ -1586,6 +1590,15 @@ int_t sys_shutdown(fd_t sock_fd, dword_t how) {
 // (IP_BOUND_IF, IPV6_BOUND_IF). The guest's interface names and indexes are
 // the host's (fs/netlink.c), except the loopback, which it calls "lo". An
 // empty name unbinds, an unknown one is ENODEV, as on Linux.
+// What is set on a host socket is recorded too, to be set again on the socket
+// that takes its place after iOS took it back (fs/sockrestart.h).
+static int host_setsockopt(struct fd *sock, int level, int name, const void *value, socklen_t length) {
+    int err = setsockopt(sock->real_fd, level, name, value, length);
+    if (err == 0)
+        sockrestart_option(sock, level, name, value, length);
+    return err;
+}
+
 static int sock_bind_to_device(struct fd *sock, const char *value, dword_t value_len) {
     char name[IF_NAMESIZE] = {};
     memcpy(name, value, value_len < sizeof(name) - 1 ? value_len : sizeof(name) - 1);
@@ -1598,11 +1611,11 @@ static int sock_bind_to_device(struct fd *sock, const char *value, dword_t value
     }
     int err = 0;
     if (sock->socket.domain == AF_INET_)
-        err = setsockopt(sock->real_fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index));
+        err = host_setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index));
     else if (sock->socket.domain == AF_INET6_)
-        err = setsockopt(sock->real_fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, sizeof(index));
+        err = host_setsockopt(sock, IPPROTO_IPV6, IPV6_BOUND_IF, &index, sizeof(index));
 #else
-    int err = setsockopt(sock->real_fd, SOL_SOCKET, SO_BINDTODEVICE, name, strlen(name));
+    int err = host_setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, name, strlen(name));
 #endif
     if (err < 0)
         return errno_map();
@@ -1617,7 +1630,7 @@ static int sock_bind_to_device(struct fd *sock, const char *value, dword_t value
 // at the index of an ip_mreqn, so each is restated in the host's terms: the
 // index through IP_MULTICAST_IFINDEX and MCAST_JOIN_GROUP, an address
 // through the plain options.
-static int sock_set_ip_multicast(int real_fd, dword_t option, const char *value, dword_t value_len) {
+static int sock_set_ip_multicast(struct fd *sock, dword_t option, const char *value, dword_t value_len) {
 #if defined(__APPLE__)
     struct {
         struct in_addr group;
@@ -1636,25 +1649,25 @@ static int sock_set_ip_multicast(int real_fd, dword_t option, const char *value,
     int err;
     if (option == IP_MULTICAST_IF_) {
         if (req.index != 0)
-            err = setsockopt(real_fd, IPPROTO_IP, IP_MULTICAST_IFINDEX, &req.index, sizeof(req.index));
+            err = host_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IFINDEX, &req.index, sizeof(req.index));
         else
-            err = setsockopt(real_fd, IPPROTO_IP, IP_MULTICAST_IF, &req.address, sizeof(req.address));
+            err = host_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, &req.address, sizeof(req.address));
     } else if (req.index != 0) {
         struct group_req gr = {.gr_interface = req.index};
         struct sockaddr_in *group = (struct sockaddr_in *) &gr.gr_group;
         group->sin_len = sizeof(*group);
         group->sin_family = AF_INET;
         group->sin_addr = req.group;
-        err = setsockopt(real_fd, IPPROTO_IP,
+        err = host_setsockopt(sock, IPPROTO_IP,
                 option == IP_ADD_MEMBERSHIP_ ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP, &gr, sizeof(gr));
     } else {
         struct ip_mreq mreq = {.imr_multiaddr = req.group, .imr_interface = req.address};
-        err = setsockopt(real_fd, IPPROTO_IP,
+        err = host_setsockopt(sock, IPPROTO_IP,
                 option == IP_ADD_MEMBERSHIP_ ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq));
     }
 #else
     // same numbers and structures as the guest
-    int err = setsockopt(real_fd, IPPROTO_IP, option, value, value_len);
+    int err = host_setsockopt(sock, IPPROTO_IP, option, value, value_len);
 #endif
     if (err < 0)
         return errno_map();
@@ -1697,11 +1710,20 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     // IP_MTU_DISCOVER has no equivalent on Darwin
     if (level == IPPROTO_IP && option == IP_MTU_DISCOVER_)
         return 0;
+    // Darwin has no packet marks; this one is for the embedding app's policy.
+    if (level == SOL_SOCKET_ && option == SO_MARK_) {
+        uint32_t mark;
+        if (value_len < sizeof(mark))
+            return _EINVAL;
+        memcpy(&mark, value, sizeof(mark));
+        __atomic_store_n(&sock->socket.mark, mark, __ATOMIC_RELAXED);
+        return 0;
+    }
     if (level == SOL_SOCKET_ && option == SO_BINDTODEVICE_)
         return sock_bind_to_device(sock, value, value_len);
     if (level == IPPROTO_IP && (option == IP_MULTICAST_IF_ ||
                 option == IP_ADD_MEMBERSHIP_ || option == IP_DROP_MEMBERSHIP_))
-        return sock_set_ip_multicast(sock->real_fd, option, value, value_len);
+        return sock_set_ip_multicast(sock, option, value, value_len);
 #if defined(__APPLE__)
     // TCP_USER_TIMEOUT (milliseconds, 0 = the default) bounds how long sent
     // data, or a SYN, may go unacknowledged. Darwin splits that in two, both
@@ -1715,8 +1737,8 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
         if ((int32_t) ms < 0)
             return _EINVAL;
         int secs = (int) ((ms + 999) / 1000);
-        if (setsockopt(sock->real_fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &secs, sizeof(secs)) < 0 ||
-                setsockopt(sock->real_fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &secs, sizeof(secs)) < 0)
+        if (host_setsockopt(sock, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &secs, sizeof(secs)) < 0 ||
+                host_setsockopt(sock, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &secs, sizeof(secs)) < 0)
             return errno_map();
         return 0;
     }
@@ -1746,7 +1768,7 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     if (real_opt == 0)
         return 0;
 
-    int err = setsockopt(sock->real_fd, real_level, real_opt, value, value_len);
+    int err = host_setsockopt(sock, real_level, real_opt, value, value_len);
 #if defined(__APPLE__)
     // Darwin takes a TCP_MAXSEG only up to the current MSS, 512 before
     // connect(); Linux takes 88..32767 at any time and clamps later. A value
@@ -1766,7 +1788,7 @@ int_t sys_setsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
     // wants SO_REUSEPORT for that. Without it a guest mDNS responder cannot
     // bind 5353 next to mDNSResponder (EADDRINUSE).
     if (level == SOL_SOCKET_ && option == SO_REUSEADDR_ && sock->socket.type == SOCK_DGRAM_ &&
-            setsockopt(sock->real_fd, SOL_SOCKET, SO_REUSEPORT, value, value_len) < 0)
+            host_setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, value, value_len) < 0)
         return errno_map();
 #endif
     return 0;
@@ -2572,7 +2594,7 @@ static int sock_close(struct fd *fd) {
         close(fd->socket.netlink_peer_fd);
         fd->socket.netlink_peer_fd = -1;
     }
-    sockrestart_end_listen(fd);
+    sockrestart_forget(fd);
     if (fd->socket.xnet != NULL)
         xnet_release(fd);
     if (fd->socket.xudp != NULL)
