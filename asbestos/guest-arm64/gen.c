@@ -526,6 +526,9 @@ extern void gadget_raddhn_vec(void);       // RADDHN Vd, Vn, Vm (rounding add re
 extern void gadget_rsubhn_vec(void);       // RSUBHN Vd, Vn, Vm (rounding sub returning high narrow)
 extern void gadget_sabal_vec(void);        // SABAL Vd, Vn, Vm (signed abs diff accumulate long)
 extern void gadget_uabal_vec(void);        // UABAL Vd, Vn, Vm (unsigned abs diff accumulate long)
+extern void gadget_sqdmlal_vec(void);
+extern void gadget_sqdmlsl_vec(void);
+extern void gadget_sqdmull_vec(void);
 extern void gadget_smlal_vec(void);        // SMLAL Vd, Vn, Vm (signed multiply-accumulate long)
 extern void gadget_umlal_vec(void);        // UMLAL Vd, Vn, Vm (unsigned multiply-accumulate long)
 extern void gadget_smlsl_vec(void);        // SMLSL Vd, Vn, Vm (signed multiply-subtract long)
@@ -533,6 +536,10 @@ extern void gadget_umlsl_vec(void);        // UMLSL Vd, Vn, Vm (unsigned multipl
 extern void gadget_ssubw_vec(void);        // SSUBW Vd, Vn, Vm (signed subtract wide)
 extern void gadget_usubw_vec(void);        // USUBW Vd, Vn, Vm (unsigned subtract wide)
 extern void gadget_sqadd_vec(void);        // SQADD Vd, Vn, Vm (signed saturating add)
+extern void gadget_suqadd_vec(void);
+extern void gadget_usqadd_vec(void);
+extern void gadget_sqabs_vec(void);
+extern void gadget_sqneg_vec(void);
 extern void gadget_uqadd_vec(void);        // UQADD Vd, Vn, Vm (unsigned saturating add)
 extern void gadget_sqsub_vec(void);        // SQSUB Vd, Vn, Vm (signed saturating sub)
 extern void gadget_uqsub_vec(void);        // UQSUB Vd, Vn, Vm (unsigned saturating sub)
@@ -5354,8 +5361,11 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
                 case 0x6:  gadget = gadget_subhn_vec; break;  // SUBHN
                 case 0x7:  gadget = gadget_sabdl_vec; break;  // SABDL
                 case 0x8:  gadget = gadget_smlal_vec; break;  // SMLAL
+                case 0x9:  gadget = size == 0 ? NULL : gadget_sqdmlal_vec; break;  // SQDMLAL
                 case 0xa:  gadget = gadget_smlsl_vec; break;  // SMLSL
+                case 0xb:  gadget = size == 0 ? NULL : gadget_sqdmlsl_vec; break;  // SQDMLSL
                 case 0xc:  gadget = gadget_smull_vec; break;  // SMULL
+                case 0xd:  gadget = size == 0 ? NULL : gadget_sqdmull_vec; break;  // SQDMULL
             }
         } else {
             switch (opcode) {
@@ -5544,6 +5554,27 @@ skip_three_different:
 
         gen(state, (unsigned long) gadget);
         gen(state, rd | (rn << 8) | (size << 16) | (Q << 24));
+        return 1;
+    }
+
+    // SUQADD/USQADD/SQABS/SQNEG (vector) - AdvSIMD two-register misc
+    // 0 Q U 01110 size 10000 opcode 10 Rn Rd: opcode 00011 adds to Rd (U=0: SUQADD, U=1: USQADD), 00111 is SQABS and SQNEG
+    if ((insn & 0x9f3ffc00) == 0x0e203800 || (insn & 0x9f3ffc00) == 0x0e207800) {
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t U = (insn >> 29) & 1;
+        uint32_t size = (insn >> 22) & 0x3;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+
+        if (size == 3 && Q == 0) {
+            gen_interrupt(state, INT_UNDEFINED);
+            return 0;
+        }
+
+        bool adds = !(insn & 0x4000);
+        void *gadget = adds ? (U ? gadget_usqadd_vec : gadget_suqadd_vec) : (U ? gadget_sqneg_vec : gadget_sqabs_vec);
+        gen(state, (unsigned long) gadget);
+        gen(state, rd | (rd << 8) | (rn << 16) | (size << 24) | (Q << 26));
         return 1;
     }
 

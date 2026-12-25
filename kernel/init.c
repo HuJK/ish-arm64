@@ -7,6 +7,7 @@
 #include "fs/fd.h"
 #include "fs/real.h"
 #include "fs/tty.h"
+#include "kernel/mm.h"
 #include "kernel/calls.h"
 #include "kernel/init.h"
 #include "kernel/personality.h"
@@ -101,6 +102,13 @@ static struct task *construct_task(struct task *parent) {
 int become_first_process() {
     // now seems like a nice time
     establish_signal_handlers();
+#ifndef __APPLE__
+    // Unless the host said how much (kernel/mm.h).
+    if (atomic_load(&anon_page_limit) == ANON_MMAP_LIMIT_PAGES) {
+        uint64_t pages = platform_host_ram() / 2 / platform_page_size();
+        ish_set_anon_page_limit(pages > ANON_MMAP_LIMIT_PAGES ? ANON_MMAP_LIMIT_PAGES : (long) pages);
+    }
+#endif
 
     struct task *task = construct_task(NULL);
     if (IS_ERR(task))

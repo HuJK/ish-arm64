@@ -7686,6 +7686,18 @@ make_vec_shift_three_same uqadd, uqadd
 make_vec_shift_three_same sqsub, sqsub
 make_vec_shift_three_same uqsub, uqsub
 
+// Those with one operand (SQABS, SQNEG), or that add it to what is in Vd (SUQADD, USQADD): the generator gives Vd as Vn and
+// Vn as Vm.
+.irp insn, suqadd, usqadd, sqabs, sqneg
+.macro \insn\()_last d, vd, vn
+    \insn \d, \vn
+.endm
+.endr
+make_vec_shift_three_same suqadd, suqadd_last
+make_vec_shift_three_same usqadd, usqadd_last
+make_vec_shift_three_same sqabs, sqabs_last
+make_vec_shift_three_same sqneg, sqneg_last
+
 // Halving sub (B/H/S only — no D variant; gen.c rejects size=3)
 // Use a dedicated macro that omits the .2d path
 .macro make_vec_three_same_noD name, insn
@@ -15675,6 +15687,38 @@ make_widening_accum smlal, smlal
 make_widening_accum umlal, umlal
 make_widening_accum smlsl, smlsl
 make_widening_accum umlsl, umlsl
+
+// SQDMLAL, SQDMLSL, SQDMULL: as those, for H and S only (gen.c refuses B).
+.macro make_widening_sat name, op
+.gadget \name\()_vec
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f       // rd
+    ubfx x10, x8, #8, #5    // rn
+    ubfx x11, x8, #16, #5   // rm
+    ubfx x12, x8, #24, #2   // size
+    add x13, _cpu, #CPU_fp
+    add x14, x13, x9, lsl #4
+    add x15, x13, x10, lsl #4
+    add x16, x13, x11, lsl #4
+    ldr q0, [x14]           // Vd (accumulator, wide)
+    ldr q1, [x15]
+    ldr q2, [x16]
+    tbz x8, #26, 1f         // Q: the upper halves
+    ext v1.16b, v1.16b, v1.16b, #8
+    ext v2.16b, v2.16b, v2.16b, #8
+1:  cmp x12, #1
+    b.ne 2f
+    \op v0.4s, v1.4h, v2.4h
+    str q0, [x14]
+    gret
+2:  \op v0.2d, v1.2s, v2.2s
+    str q0, [x14]
+    gret
+.endm
+make_widening_sat sqdmlal, sqdmlal
+make_widening_sat sqdmlsl, sqdmlsl
+make_widening_sat sqdmull, sqdmull
 
 /*
  * Scalar two-register miscellaneous (integer, 64-bit only)
