@@ -20,6 +20,17 @@
 // /dev/ttyX where X is minor
 #define TTY_CONSOLE_MAJOR 4
 
+// --- misc devices ---
+#define MISC_MAJOR 10
+// /dev/vsock
+#define DEV_VSOCK_MINOR 121
+
+// --- video devices ---
+#define VIDEO_MAJOR 81
+// /dev/videoN
+#define DEV_VIDEO_DECODER_MINOR 0
+#define DEV_VIDEO_ENCODER_MINOR 1
+
 // --- alternate tty devices ---
 #define TTY_ALTERNATE_MAJOR 5
 // /dev/tty

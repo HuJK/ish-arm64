@@ -1749,6 +1749,8 @@ if get_option('kernel') == 'ish'
         'fs/path.c',
         'fs/real.c',
         'fs/fake.c',
+        'fs/erofs.c',
+        'fs/layerfs.c',
         'fs/netfs.c',
 
         'fs/proc.c',
@@ -1764,6 +1766,8 @@ if get_option('kernel') == 'ish'
         'fs/sock.c',
         'fs/netlink.c',
         'fs/xnet.c',
+        'fs/vsock.c',
+        'fs/video.c',
         'fs/pipe.c',
         'fs/sockrestart.c',
         'fs/lock.c',

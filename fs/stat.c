@@ -64,7 +64,13 @@ int generic_statat(struct fd *at, const char *path_raw, struct statbuf *stat, bo
     struct mount *mount = find_mount_and_trim_path(path);
     memset(stat, 0, sizeof(*stat));
     err = mount->fs->stat(mount, path, stat);
+    bool may_be_descriptor = err == _ENOENT && mount->fs == &procfs && follow_links;
     mount_release(mount);
+    struct fd *fd = may_be_descriptor ? generic_open_descriptor(at, path_raw) : NULL;
+    if (fd != NULL) {
+        err = fd->mount != NULL ? fd->mount->fs->fstat(fd, stat) : _ENOENT;
+        fd_close(fd);
+    }
     return err;
 }
 

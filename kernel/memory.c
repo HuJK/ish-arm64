@@ -659,7 +659,9 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
         unmapped++;
         if (--data->refcount == 0) {
             // vdso wasn't allocated with mmap, it's just in our data segment
-            if (data->data != vdso_data) {
+            if (data->release != NULL) {
+                data->release(data->owner);
+            } else if (data->data != vdso_data) {
                 munmap(data->data, data->size);
                 host_frees++;
             }

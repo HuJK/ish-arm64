@@ -2,7 +2,9 @@
 #include <inttypes.h>
 #include <string.h>
 #include "kernel/calls.h"
+#include "fs/dev.h"
 #include "fs/proc.h"
+#include "fs/stat.h"
 #include "platform/platform.h"
 
 static int proc_show_version(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
@@ -34,7 +36,7 @@ static int proc_show_cpuinfo(struct proc_entry *UNUSED(entry), struct proc_data 
         // ARM64 format
         proc_printf(buf, "BogoMIPS\t: 48.00\n");
         // Include crypto features that iSH ARM64 emulates
-        proc_printf(buf, "Features\t: fp asimd evtstrm aes pmull atomics\n");
+        proc_printf(buf, "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics sha512\n");
         proc_printf(buf, "CPU implementer\t: 0x00\n");
         proc_printf(buf, "CPU architecture: 8\n");
         proc_printf(buf, "CPU variant\t: 0x0\n");
@@ -113,7 +115,9 @@ static void proc_print_escaped(struct proc_data *buf, const char *str) {
 
 // What a container sees mounted: what is under its root, by the paths it knows, and nothing of
 // where it is on the host.
-static int proc_show_container_mounts(struct proc_data *buf) {
+// - with_ids: as /proc/self/mountinfo has it, with the device `stat` gives for what is there.
+int proc_show_container_mounts(struct proc_data *buf, bool with_ids) {
+    int id = 1;
     char root[MAX_PATH];
     lock(&current->fs->lock);
     int err = generic_getpath(current->fs->root, root);
@@ -121,23 +125,35 @@ static int proc_show_container_mounts(struct proc_data *buf) {
     if (err < 0)
         return err;
     size_t len = strcmp(root, "/") == 0 ? 0 : strlen(root);
-    proc_printf(buf, "root / fake rw 0 0\n");
     lock(&mounts_lock);
     struct mount *mount;
-    list_for_each_entry(&mounts, mount, mounts) {
-        if (strncmp(mount->point, root, len) != 0 || mount->point[len] != '/')
+    // The list has the longest first; what is mounted on something comes after that here.
+    list_for_each_entry_reverse(&mounts, mount, mounts) {
+        if (strncmp(mount->point, root, len) != 0 || (mount->point[len] != '/' && mount->point[len] != '\0'))
             continue;
-        proc_printf(buf, "%s ", mount->fs->name);
-        proc_print_escaped(buf, mount->point + len);
-        proc_printf(buf, " %s %s 0 0\n", mount->fs->name, mount->flags & MS_READONLY_ ? "ro" : "rw");
+        const char *name = mount->fs->name, *point = mount->point[len] != '\0' ? mount->point + len : "/";
+        const char *access = mount->flags & MS_READONLY_ ? "ro" : "rw", *info = mount->info;
+        if (with_ids) {
+            struct statbuf stat = {};
+            if (mount->fs->stat != NULL && mount->fs != &procfs)
+                mount->fs->stat(mount, "", &stat);
+            bool is_root = mount->point[len] == '\0';
+            proc_printf(buf, "%d %d %d:%d / ", is_root ? 1 : ++id, is_root ? 0 : 1, dev_major(stat.dev), dev_minor(stat.dev));
+            proc_print_escaped(buf, point);
+            proc_printf(buf, " %s - %s %s %s%s%s\n", access, name, name, access, *info ? "," : "", info);
+        } else {
+            proc_printf(buf, "%s ", name);
+            proc_print_escaped(buf, point);
+            proc_printf(buf, " %s %s%s%s 0 0\n", name, access, *info ? "," : "", info);
+        }
     }
     unlock(&mounts_lock);
     return 0;
 }
 
-static int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+int proc_show_mounts(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     if (current->container != 0)
-        return proc_show_container_mounts(buf);
+        return proc_show_container_mounts(buf, false);
     struct mount *mount;
     list_for_each_entry(&mounts, mount, mounts) {
         const char *point = mount->point;

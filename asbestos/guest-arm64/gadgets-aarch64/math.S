@@ -3749,8 +3749,9 @@ msub_store:
     b .Lmrs_store
 
 .Lmrs_id_aa64isar0:
-    // ID_AA64ISAR0_EL1: report no optional crypto/SVE-related extensions.
-    mov x10, #0
+    // ID_AA64ISAR0_EL1: what AT_HWCAP says (kernel/exec.c): AES+PMULL, SHA1, SHA2+SHA512, CRC32, atomics.
+    movz x10, #0x2120
+    movk x10, #0x21, lsl #16
     b .Lmrs_store
 
 .Lmrs_id_aa64isar1:

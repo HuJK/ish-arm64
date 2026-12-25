@@ -246,7 +246,7 @@ void proc_maps_dump(struct task *task, struct proc_data *buf) {
         } else if (data->name != NULL) {
             strcpy(path, data->name);
         } else if (data->fd != NULL) {
-            generic_getpath(start_pt->data->fd, path);
+            generic_getpath_shown(start_pt->data->fd, path);
         }
 #ifdef GUEST_ARM64
         proc_printf(buf, "%012llx-%012llx %c%c%c%c %08lx 00:00 %-10d %s\n",
@@ -355,7 +355,7 @@ static int proc_pid_fd_readlink(struct proc_entry *entry, char *buf) {
     proc_put_task(task); // releases pids_lock
     if (fd == NULL)
         return _ENOENT;
-    int err = generic_getpath(fd, buf);
+    int err = generic_getpath_shown(fd, buf);
     fd_close(fd);
     return err;
 }
@@ -369,7 +369,7 @@ static int proc_pid_exe_readlink(struct proc_entry *entry, char *buf) {
     if (task->mm == NULL || task->mm->exefile == NULL)
         err = _ENOENT;
     else
-        err = generic_getpath(task->mm->exefile, buf);
+        err = generic_getpath_shown(task->mm->exefile, buf);
     unlock(&task->general_lock);
     proc_put_task(task);
     return err;
@@ -397,12 +397,22 @@ static int proc_pid_cwd_readlink(struct proc_entry *entry, char *buf) {
     if (task == NULL)
         return _ESRCH;
     lock(&task->fs->lock);
-    int err = generic_getpath(task->fs->pwd, buf);
+    struct fd *pwd = fd_retain(task->fs->pwd);
     unlock(&task->fs->lock);
     proc_put_task(task);
+    int err = generic_getpath_shown(pwd, buf);
+    fd_close(pwd);
     return err;
 }
 
+
+// fs/proc/root.c
+int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf);
+int proc_show_container_mounts(struct proc_data *buf, bool with_ids);
+
+// Of the reader's container: the only ones it may see.
+static int proc_pid_mountinfo_show(struct proc_entry *UNUSED(entry), struct proc_data *buf) { return proc_show_container_mounts(buf, true); }
+static int proc_pid_mounts_show(struct proc_entry *entry, struct proc_data *buf) { return proc_show_mounts(entry, buf); }
 
 struct proc_children proc_pid_children = PROC_CHILDREN({
     {"auxv", .show = proc_pid_auxv_show},
@@ -412,6 +422,8 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"fd", S_IFDIR, .readdir = proc_pid_fd_readdir},
     {"maps", .show = proc_pid_maps_show},
     {"mem", .pread = proc_pid_mem_pread, .pwrite = proc_pid_mem_pwrite},
+    {"mountinfo", .show = proc_pid_mountinfo_show},
+    {"mounts", .show = proc_pid_mounts_show},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
     {"task", S_IFDIR, .readdir = proc_pid_task_readdir},

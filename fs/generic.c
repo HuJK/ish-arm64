@@ -31,6 +31,28 @@ bool contains_mount_point(const char *path) {
     return false;
 }
 
+// /proc/self/fd/<n>, /dev/stdin, bash's <(...): for a pipe or a socket the link's text ("pipe:[1]") is no path, and Linux
+// opens what it stands for. The same open file then, retained; NULL: not one of those.
+struct fd *generic_open_descriptor(struct fd *at, const char *path_raw) {
+    char path[MAX_PATH], target[MAX_PATH];
+    for (int links = 0; links < 5; links++) {
+        if (path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW) < 0)
+            return NULL;
+        struct mount *mount = find_mount_and_trim_path(path);
+        int pid, number, end = 0;
+        bool is_descriptor = mount->fs == &procfs && sscanf(path, "/%d/fd/%d%n", &pid, &number, &end) == 2 && path[end] == '\0';
+        ssize_t n = is_descriptor || mount->fs->readlink == NULL ? -1 : mount->fs->readlink(mount, path, target, sizeof(target) - 1);
+        mount_release(mount);
+        if (is_descriptor)
+            return pid == current->tgid ? f_get_retained(number) : NULL;
+        if (n <= 0 || target[0] != '/')
+            return NULL;
+        target[n] = '\0';
+        path_raw = target;
+    }
+    return NULL;
+}
+
 struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mode) {
     if (flags & O_RDWR_ && flags & O_WRONLY_)
         return ERR_PTR(_EINVAL);
@@ -41,8 +63,10 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     // host open(): path_normalize resolves the final component itself, so by
     // the time the fs open() runs the symlink is already gone. Leaving it
     // unresolved makes the S_ISLNK check below return ELOOP, as Linux does.
+    // A file that must be new is not made where a link leads, either.
+    bool stays = flags & O_NOFOLLOW_ || (flags & O_CREAT_ && flags & O_EXCL_);
     int err = path_normalize(at, path_raw, path,
-            (flags & O_NOFOLLOW_ ? N_SYMLINK_NOFOLLOW : N_SYMLINK_FOLLOW) |
+            (stays ? N_SYMLINK_NOFOLLOW : N_SYMLINK_FOLLOW) |
             (flags & O_CREAT_ ? N_PARENT_DIR_WRITE : 0));
     if (err < 0)
         return ERR_PTR(err);
@@ -51,7 +75,13 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
     if (IS_ERR(fd)) {
         // if an error happens after this point, fd_close will release the
         // mount, but right now we need to do it manually
+        bool may_be_descriptor = mount->fs == &procfs && PTR_ERR(fd) == _ENOENT && !stays;
         mount_release(mount);
+        if (may_be_descriptor) {
+            struct fd *same = generic_open_descriptor(at, path_raw);
+            if (same != NULL)
+                return same;
+        }
         return fd;
     }
     fd->mount = mount;
@@ -146,6 +176,26 @@ int generic_getpath(struct fd *fd, char *buf) {
         return _ENAMETOOLONG;
     memmove(buf + strlen(fd->mount->point), buf, strlen(buf) + 1);
     memcpy(buf, fd->mount->point, strlen(fd->mount->point));
+    if (buf[0] == '\0')
+        strcpy(buf, "/");
+    return 0;
+}
+
+int generic_getpath_shown(struct fd *fd, char *buf) {
+    int err = generic_getpath(fd, buf);
+    if (err < 0 || current == NULL || current->fs == NULL)
+        return err;
+    lock(&current->fs->lock);
+    struct fd *root = current->fs->chrooted ? fd_retain(current->fs->root) : NULL;
+    unlock(&current->fs->lock);
+    if (root == NULL)
+        return 0;
+    char root_path[MAX_PATH];
+    err = generic_getpath(root, root_path);
+    fd_close(root);
+    size_t length = err < 0 || strcmp(root_path, "/") == 0 ? 0 : strlen(root_path);
+    if (length > 0 && strncmp(buf, root_path, length) == 0 && (buf[length] == '/' || buf[length] == '\0'))
+        memmove(buf, buf + length, strlen(buf + length) + 1);
     if (buf[0] == '\0')
         strcpy(buf, "/");
     return 0;
@@ -318,7 +368,7 @@ ssize_t generic_readlinkat(struct fd *at, const char *path_raw, char *buf, size_
 
 int generic_mkdirat(struct fd *at, const char *path_raw, mode_t_ mode) {
     char path[MAX_PATH];
-    int err = path_normalize(at, path_raw, path, N_SYMLINK_FOLLOW | N_PARENT_DIR_WRITE);
+    int err = path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
     struct mount *mount = find_mount_and_trim_path(path);
@@ -332,7 +382,7 @@ int generic_mkdirat(struct fd *at, const char *path_raw, mode_t_ mode) {
 
 int generic_rmdirat(struct fd *at, const char *path_raw) {
     char path[MAX_PATH];
-    int err = path_normalize(at, path_raw, path, N_SYMLINK_FOLLOW | N_PARENT_DIR_WRITE);
+    int err = path_normalize(at, path_raw, path, N_SYMLINK_NOFOLLOW | N_PARENT_DIR_WRITE);
     if (err < 0)
         return err;
     if (contains_mount_point(path))

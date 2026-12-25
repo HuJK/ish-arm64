@@ -812,10 +812,11 @@ dword_t sys_ioctl(fd_t f, dword_t cmd, addr_t arg) {
 dword_t sys_getcwd(addr_t buf_addr, dword_t size) {
     STRACE("getcwd(%#x, %#x)", buf_addr, size);
     lock(&current->fs->lock);
-    struct fd *wd = current->fs->pwd;
-    char pwd[MAX_PATH + 1];
-    int err = generic_getpath(wd, pwd);
+    struct fd *wd = fd_retain(current->fs->pwd);
     unlock(&current->fs->lock);
+    char pwd[MAX_PATH + 1];
+    int err = generic_getpath_shown(wd, pwd);
+    fd_close(wd);
     if (err < 0)
         return err;
 
@@ -1218,7 +1219,7 @@ dword_t sys_truncate64(addr_t path_addr, off_t_ size) {
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
-    return generic_setattrat(NULL, path, make_attr(size, size), true);
+    return generic_setattrat(AT_PWD, path, make_attr(size, size), true);
 }
 
 dword_t sys_ftruncate64(fd_t f, off_t_ size) {
@@ -1248,7 +1249,7 @@ dword_t sys_truncate64(addr_t path_addr, dword_t size_low, dword_t size_high) {
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
-    return generic_setattrat(NULL, path, make_attr(size, size), true);
+    return generic_setattrat(AT_PWD, path, make_attr(size, size), true);
 }
 
 dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
@@ -1499,12 +1500,18 @@ dword_t sys_fadvise64(fd_t f, uint64_t offset, uint64_t len, dword_t advice) {
 dword_t sys_mincore(addr_t addr, dword_t length, addr_t vec_addr) {
     STRACE("mincore(%#x, %u, %#x)", addr, length, vec_addr);
 
-    // Page size is 4096
-    size_t page_size = 4096;
-    size_t pages = (length + page_size - 1) / page_size;
+    if (PGOFFSET(addr) != 0)
+        return _EINVAL;
+    pages_t pages = PAGE_ROUND_UP(length);
 
-    // Write 1 (page in memory) for each page
-    for (size_t i = 0; i < pages; i++) {
+    // Write 1 (page in memory) for each page. One that is not mapped is an error: that is how gnulib's
+    // stack overflow handler (GNU grep) finds the end of a mapping, and it looks until it gets one.
+    for (pages_t i = 0; i < pages; i++) {
+        read_wrlock(&current->mem->lock);
+        bool is_mapped = mem_pt(current->mem, PAGE(addr) + i) != NULL;
+        read_wrunlock(&current->mem->lock);
+        if (!is_mapped)
+            return _ENOMEM;
         unsigned char in_mem = 1;
         if (user_put(vec_addr + i, in_mem))
             return _EFAULT;

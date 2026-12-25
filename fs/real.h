@@ -29,6 +29,8 @@ int realfs_utime(struct mount *mount, const char *path, struct timespec atime, s
 
 int realfs_statfs(struct mount *mount, struct statfsbuf *stat);
 int realfs_flock(struct fd *fd, int operation);
+// The same for a file that is not a host file of its own; `dev` and `ino` say which it is.
+int realfs_flock_as(struct fd *fd, uint64_t dev, uint64_t ino, int operation);
 int realfs_getpath(struct fd *fd, char *buf);
 bool realfs_eintr_retry(void);
 ssize_t realfs_read_ready(int real_fd, void *buf, size_t bufsize);
@@ -43,6 +45,8 @@ off_t realfs_lseek(struct fd *fd, off_t offset, int whence);
 
 int realfs_poll(struct fd *fd);
 int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags);
+// The same for a file that is a part of a host file: `size` bytes at `base` (a negative size: not known).
+int realfs_map(int real_fd, off_t base, off_t size, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags);
 int realfs_fsync(struct fd *fd);
 int realfs_getflags(struct fd *fd);
 int realfs_setflags(struct fd *fd, dword_t arg);

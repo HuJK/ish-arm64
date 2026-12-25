@@ -380,21 +380,24 @@ int realfs_poll(struct fd *fd) {
 }
 
 int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags) {
+    struct stat st;
+    return realfs_map(fd->real_fd, 0, fstat(fd->real_fd, &st) == 0 ? st.st_size : -1, mem, start, pages, offset, prot, flags);
+}
+
+int realfs_map(int real_fd, off_t base, off_t size, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int flags) {
     int mmap_flags = 0;
     if (flags & MMAP_PRIVATE) mmap_flags |= MAP_PRIVATE;
     if (flags & MMAP_SHARED) mmap_flags |= MAP_SHARED;
     int mmap_prot = PROT_READ;
     if (prot & P_WRITE) mmap_prot |= PROT_WRITE;
 
+    offset += base;
     off_t real_offset = (offset / real_page_size) * real_page_size;
     off_t correction = offset - real_offset;
     size_t map_size = (pages * PAGE_SIZE) + correction;
 
-    struct stat st;
-    int have_stat = (fstat(fd->real_fd, &st) == 0);
-
     // Check if the mapping extends beyond the file size.
-    if (have_stat && (off_t)(real_offset + map_size) > st.st_size) {
+    if (size >= 0 && (off_t)(real_offset + map_size) > base + size) {
         // For MAP_SHARED writable mappings, use a direct file-backed mmap.
         // The host kernel handles beyond-EOF correctly: writes within the
         // file are flushed on munmap, and the zero-filled region between
@@ -404,7 +407,7 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
         // truncate it back, leaving trailing null bytes that corrupt files.
         if ((mmap_flags & MAP_SHARED) && (mmap_prot & PROT_WRITE)) {
             char *memory = mmap(NULL, map_size,
-                    mmap_prot, mmap_flags, fd->real_fd, real_offset);
+                    mmap_prot, mmap_flags, real_fd, real_offset);
             if (memory != MAP_FAILED) {
                 return pt_map(mem, start, pages, memory, correction, prot);
             }
@@ -417,14 +420,14 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
         if (memory == MAP_FAILED)
             return _ENOMEM;
         size_t file_bytes = 0;
-        if (st.st_size > real_offset)
-            file_bytes = st.st_size - real_offset;
+        if (base + size > real_offset)
+            file_bytes = base + size - real_offset;
         if (file_bytes > map_size)
             file_bytes = map_size;
         size_t file_map_size = (file_bytes / real_page_size) * real_page_size;
         if (file_map_size > 0) {
             char *file_map = mmap(memory, file_map_size,
-                    mmap_prot, mmap_flags | MAP_FIXED, fd->real_fd, real_offset);
+                    mmap_prot, mmap_flags | MAP_FIXED, real_fd, real_offset);
             if (file_map == MAP_FAILED)
                 file_map_size = 0;
         }
@@ -432,7 +435,7 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
             size_t remaining = file_bytes - file_map_size;
             size_t total_read = 0;
             while (total_read < remaining) {
-                ssize_t n = pread(fd->real_fd, memory + file_map_size + total_read,
+                ssize_t n = pread(real_fd, memory + file_map_size + total_read,
                                   remaining - total_read,
                                   real_offset + file_map_size + total_read);
                 if (n <= 0) break;
@@ -446,7 +449,7 @@ int realfs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off
     }
 
     char *memory = mmap(NULL, map_size,
-            mmap_prot, mmap_flags, fd->real_fd, real_offset);
+            mmap_prot, mmap_flags, real_fd, real_offset);
     if (memory == MAP_FAILED)
         return _ENOMEM;
 
@@ -710,13 +713,10 @@ static const char *flock_proxy_dir(void) {
     return flock_dir;
 }
 
-static int flock_proxy_fd(struct fd *fd) {
+static int flock_proxy_fd(struct fd *fd, uint64_t dev, uint64_t ino) {
     int have = atomic_load(&fd->flock_proxy);
     if (have != 0)
         return have - 1;
-    struct stat st;
-    if (fstat(fd->real_fd, &st) < 0)
-        return -1;
     const char *dir = flock_proxy_dir();
     if (dir[0] == '\0') {
         atomic_store(&flock_proxy_dir_broken, 1);
@@ -725,7 +725,7 @@ static int flock_proxy_fd(struct fd *fd) {
     }
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/%llx-%llx", dir,
-             (unsigned long long) st.st_dev, (unsigned long long) st.st_ino);
+             (unsigned long long) dev, (unsigned long long) ino);
     int pfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (pfd < 0 && errno == ENOENT) {
         flock_proxy_dir_recreate();
@@ -744,12 +744,19 @@ static int flock_proxy_fd(struct fd *fd) {
 }
 
 int realfs_flock(struct fd *fd, int operation) {
+    struct stat st;
+    if (fstat(fd->real_fd, &st) < 0)
+        return errno_map();
+    return realfs_flock_as(fd, st.st_dev, st.st_ino, operation);
+}
+
+int realfs_flock_as(struct fd *fd, uint64_t dev, uint64_t ino, int operation) {
     int real_op = 0;
     if (operation & LOCK_SH_) real_op |= LOCK_SH;
     if (operation & LOCK_EX_) real_op |= LOCK_EX;
     if (operation & LOCK_UN_) real_op |= LOCK_UN;
     if (operation & LOCK_NB_) real_op |= LOCK_NB;
-    int pfd = flock_proxy_fd(fd);
+    int pfd = flock_proxy_fd(fd, dev, ino);
     if (pfd < 0 && atomic_load(&flock_proxy_dir_broken)) {
         // No usable directory for the proxies. Locking the real file risks the
         // 0xdead10cc kill this proxy exists to avoid, but a process where every

@@ -13,7 +13,9 @@ struct fd *adhoc_fd_create(const struct fd_ops *ops) {
         return NULL;
     mount_retain(&adhoc_mount);
     fd->mount = &adhoc_mount;
-    fd->stat = (struct statbuf) {};
+    // Two of them are told apart by it (diff <(a) <(b)).
+    static _Atomic unsigned long next_inode = 1;
+    fd->stat = (struct statbuf) {.inode = next_inode++};
     return fd;
 }
 
@@ -40,11 +42,10 @@ static int adhoc_fsetattr(struct fd *fd, struct attr attr) {
 }
 
 static int adhoc_getpath(struct fd *fd, char *buf) {
-    const char *type = "unknown"; // TODO allow this to be customized
-    if (fd->stat.inode == 0)
-        sprintf(buf, "anon_inode:[%s]", type);
+    if (S_ISFIFO(fd->stat.mode) || S_ISSOCK(fd->stat.mode))
+        sprintf(buf, "%s:[%lu]", S_ISFIFO(fd->stat.mode) ? "pipe" : "socket", (unsigned long) fd->stat.inode);
     else
-        sprintf(buf, "%s:[%lu]", type, (unsigned long) fd->stat.inode);
+        strcpy(buf, "anon_inode:[unknown]"); // TODO allow this to be customized
     return 0;
 }
 

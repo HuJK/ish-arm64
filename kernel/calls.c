@@ -196,6 +196,7 @@ void handle_interrupt(int interrupt) {
                         case 98:  // futex: only an untimed wait
                             current->syscall_restartable = _a3 == 0;
                             break;
+                        case 29:  // ioctl: a device's, waiting for a buffer or an event
                         case 63:  // read
                         case 64:  // write
                         case 65:  // readv

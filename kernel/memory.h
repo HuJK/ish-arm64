@@ -116,6 +116,9 @@ struct data {
     struct fd *fd;
     size_t file_offset;
     const char *name;
+    // Memory that somebody else keeps (fs/video.c) is given back with this, not with munmap().
+    void (*release)(void *owner);
+    void *owner;
     // Guest module id + 1 for the ARM64 JIT (asbestos/guest-arm64/jit.c), 0
     // until looked up. Not under ISH_JIT: app code sees this struct too.
     int jit_mod;

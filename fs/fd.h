@@ -91,6 +91,9 @@ struct fd {
             // The name server the guest asked for last, while the app's
             // answers in its place (sock_set_dns_relay); family 0 for none.
             struct sockaddr_in6 dns_peer;
+            // AF_VSOCK (fs/vsock.h): the name bind() gave it, its port, and the port of who it is connected to.
+            struct vsock_name *vsock;
+            uint32_t vsock_port, vsock_peer;
             cond_t unix_got_peer;
             // Queue of struct scm for sending file descriptors
             // locked by fd->lock
