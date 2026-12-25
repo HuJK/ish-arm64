@@ -151,8 +151,17 @@ void vsock_release(struct fd *sock) {
     sock->socket.vsock = NULL;
 }
 
+// The app's end, in its own system's terms, and the guest's.
+#if defined(_WIN32)
+static int make_app_pair(int pair[2]) { return px_app_pair(&pair[0], &pair[1]) < 0 ? errno_map() : 0; }
+static void close_app(int app) { px_app_close(app); }
+#else
+static int make_app_pair(int pair[2]) { return make_pair(pair); }
+static void close_app(int app) { close(app); }
+#endif
+
 int vsock_connect(int container, uint32_t port) {
-    int pair[2], err = make_pair(pair);
+    int pair[2], err = make_app_pair(pair);
     if (err < 0)
         return err;
     lock(&names_lock);
@@ -167,7 +176,7 @@ int vsock_connect(int container, uint32_t port) {
         name->waiting[name->count++] = pair[1];
     unlock(&names_lock);
     if (err < 0) {
-        close(pair[0]);
+        close_app(pair[0]);
         close(pair[1]);
         return err;
     }

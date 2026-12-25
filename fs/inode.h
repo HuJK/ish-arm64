@@ -78,6 +78,17 @@ struct flock32_ {
     pid_t_ pid;
 } __attribute__((packed));
 
+// arm64 has one kind only, aligned, for F_GETLK, F_SETLK and F_SETLKW.
+struct flock_arm64_ {
+    word_t type;
+    word_t whence;
+    dword_t pad;
+    off_t_ start;
+    off_t_ len;
+    pid_t_ pid;
+    dword_t pad2;
+};
+
 int fcntl_getlk(struct fd *fd, struct flock_ *flock);
 // cmd should be either F_SETLK or F_SETLKW
 int fcntl_setlk(struct fd *fd, struct flock_ *flock, bool block);

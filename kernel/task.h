@@ -114,6 +114,8 @@ struct task {
     // (whole guest address space) from leaking forever when the thread never
     // re-enters do_exit(). Cleared once released so it never double-frees.
     bool mm_release_deferred;
+    // The leaked thread frees this struct itself: it outlives its reaping (task_destroy).
+    bool thread_frees;
     // [T-ish-exit-valve-progress] Set by the thread itself on entering
     // do_exit, before it queues for pids_lock. do_exit_group's safety valve
     // reads it to tell a thread that is already exiting (merely waiting its
@@ -220,6 +222,8 @@ struct tgroup {
     cond_t stopped_cond;
 
     struct tty *tty;
+    // Of a session's leader whose terminal was hung up: the group that was in front.
+    pid_t_ tty_front;
     struct timer *itimer;
 #define TIMERS_MAX 16
     struct posix_timer posix_timers[TIMERS_MAX];

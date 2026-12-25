@@ -7,6 +7,7 @@
 #include "debug.h"
 #include "kernel/calls.h"
 #include "emu/interrupt.h"
+#include "emu/tlb.h"
 #include "util/signpost.h"
 #include "kernel/memory.h"
 #include "kernel/mm.h"
@@ -197,6 +198,19 @@ void handle_interrupt(int interrupt) {
                             current->syscall_restartable = _a3 == 0;
                             break;
                         case 29:  // ioctl: a device's, waiting for a buffer or an event
+                        case 25:  // fcntl: waiting for a lock
+                        case 32:  // flock
+                        case 56:  // openat: a named pipe, waiting for the other end
+                        case 437: // openat2
+                        case 67:  // pread64
+                        case 68:  // pwrite64
+                        case 69:  // preadv
+                        case 70:  // pwritev
+                        case 71:  // sendfile
+                        case 76:  // splice
+                        case 243: // recvmmsg
+                        case 269: // sendmmsg
+                        case 278: // getrandom
                         case 63:  // read
                         case 64:  // write
                         case 65:  // readv
@@ -304,6 +318,33 @@ void handle_interrupt(int interrupt) {
                     (unsigned long long)cpu->pc,
                     (unsigned long long)cpu->segfault_addr,
                     cpu->segfault_was_write);
+#ifdef GUEST_ARM64
+        if (guest_misaligned) {
+            guest_misaligned = false;
+            struct siginfo_ misaligned = {.code = BUS_ADRALN_, .fault.addr = cpu->segfault_addr};
+            gpf_use_precise_pc(cpu);
+            deliver_signal(current, SIGBUS_, misaligned);
+            goto gpf_handled;
+        }
+#endif
+        // A page that is there and may not be touched at all: nothing below has a better idea.
+        if (mem_no_access(current->mem, cpu->segfault_addr)) {
+            struct siginfo_ refused = {.code = SEGV_ACCERR_, .fault.addr = cpu->segfault_addr};
+            deliver_signal(current, SIGSEGV_, refused);
+            goto gpf_handled;
+        }
+#ifdef ENGINE_DYNARMIC
+        // This engine asks the kernel for the page before it gives up (stacks have grown, reservations are
+        // filled, copies made), and reports the instruction, the address and the registers as hardware
+        // does. So this is what Linux would raise a signal for: the guesses below, which map a page or
+        // skip the load, are for an engine that knows less.
+        struct siginfo_ info = {
+            .code = mem_segv_reason(current->mem, cpu->segfault_addr),
+            .fault.addr = cpu->segfault_addr,
+        };
+        deliver_signal(current, SIGSEGV_, info);
+        goto gpf_handled;
+#endif
 #ifdef GUEST_ARM64
         // Instruction-fetch fault: if the guest PC itself points to
         // unmapped memory, the JIT could not even read an instruction
@@ -1348,7 +1389,7 @@ static inline int fast_fstat64(struct cpu_state *cpu) {
     addr_t statbuf_addr = (addr_t)cpu->regs[1];
 
     // Quick validation: fd must be valid
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL)
         return -1;  // Fall back to slow path
 
@@ -1426,7 +1467,7 @@ static inline int fast_read(struct cpu_state *cpu) {
     if (size > 4096)
         return -1;
 
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 
@@ -1461,7 +1502,7 @@ static inline int fast_write(struct cpu_state *cpu) {
     if (size > 4096)
         return -1;
 
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL || fd->ops != &realfs_fdops)
         return -1;
 

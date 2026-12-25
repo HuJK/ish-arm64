@@ -23,11 +23,14 @@
 
 // increment the change count
 static void mem_changed(struct mem *mem);
+// The same, when only these pages changed
+static void mem_changed_range(struct mem *mem, page_t start, pages_t pages);
 static struct mmu_ops mem_mmu_ops;
 
 #include "kernel/mm.h"
 #include "emu/tlb.h"
 #include "platform/platform.h"
+#include "platform/host_context_aarch64.h"
 
 
 #ifdef GUEST_ARM64
@@ -86,6 +89,9 @@ void mem_destroy(struct mem *mem) {
            current ? current->pid : -1, (void *) mem,
            (unsigned long long) MM_OF_MEM(mem)->seq, mem->lock.val, mem->lock.pid);
     write_wrlock(&mem->lock);
+#ifdef ENGINE_DYNARMIC
+    asbestos_detach_threads(mem->mmu.asbestos);
+#endif
     pt_unmap_always(mem, 0, MEM_PAGES);
     while (mem->reservations) {
         struct mem_reservation *r = mem->reservations;
@@ -609,7 +615,66 @@ int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t of
         pt->flags = flags;
 
     }
+#ifdef ENGINE_DYNARMIC
+    asbestos_pages_mapped(mem->mmu.asbestos, start, pages);
+#endif
     return 0;
+}
+
+// A lock that a signal handler may take: whoever has it touches no guest memory.
+static atomic_flag file_maps_lock = ATOMIC_FLAG_INIT;
+static struct list file_maps = {&file_maps, &file_maps};
+static void file_maps_enter(void) { while (atomic_flag_test_and_set_explicit(&file_maps_lock, memory_order_acquire)); }
+static void file_maps_leave(void) { atomic_flag_clear_explicit(&file_maps_lock, memory_order_release); }
+
+void mem_mapped_file(struct mem *mem, page_t page, struct fd *fd, size_t offset) {
+    struct data *data = mem_pt(mem, page)->data;
+    data->fd = fd_retain(fd);
+    data->file_offset = offset;
+    file_maps_enter();
+    list_add(&file_maps, &data->files);
+    file_maps_leave();
+}
+
+static struct sigaction before_lost_page;
+
+static void lost_page(int sig, siginfo_t *info, void *context) {
+    int saved_errno = errno;
+    uintptr_t page = (uintptr_t) info->si_addr & ~((uintptr_t) real_page_size - 1);
+    bool ours = false;
+    struct data *data;
+#if defined(__aarch64__)
+    if (host_ctx_aarch64_is_alignment(context))
+        page = 0;   // the file is all there
+#endif
+    file_maps_enter();
+    list_for_each_entry(&file_maps, data, files) {
+        uintptr_t start = (uintptr_t) data->data;
+        if (page >= start && page < start + data->size) {
+            ours = mmap((void *) page, real_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
+            break;
+        }
+    }
+    file_maps_leave();
+    errno = saved_errno;
+    if (ours)
+        return;
+    // Not a guest's.
+    if (before_lost_page.sa_flags & SA_SIGINFO)
+        before_lost_page.sa_sigaction(sig, info, context);
+    else if (before_lost_page.sa_handler != SIG_DFL && before_lost_page.sa_handler != SIG_IGN)
+        before_lost_page.sa_handler(sig);
+    else
+        signal(sig, SIG_DFL); // happens again, and ends
+}
+
+void mem_survive_lost_files(void) {
+    static atomic_flag done = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&done))
+        return;
+    struct sigaction action = {.sa_sigaction = lost_page, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGBUS, &action, &before_lost_page);
 }
 
 int pt_unmap(struct mem *mem, page_t start, pages_t pages) {
@@ -658,6 +723,11 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
         mem_pt_del(mem, page);
         unmapped++;
         if (--data->refcount == 0) {
+            if (data->fd != NULL) {
+                file_maps_enter();
+                list_remove(&data->files);
+                file_maps_leave();
+            }
             // vdso wasn't allocated with mmap, it's just in our data segment
             if (data->release != NULL) {
                 data->release(data->owner);
@@ -675,7 +745,7 @@ int pt_unmap_always(struct mem *mem, page_t start, pages_t pages) {
     ish_diag_add(DIAG_UNMAP_HOST_FREES, host_frees);
     if (unmapped >= 256)   // 1 MB and more
         ish_diag_event(DIAG_EV_BIG_MUNMAP, (int64_t) unmapped, sharers);
-    mem_changed(mem);
+    mem_changed_range(mem, start, pages);
     return 0;
 }
 
@@ -988,7 +1058,7 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
                 return errno_map();
         }
     }
-    mem_changed(mem);
+    mem_changed_range(mem, start, pages);
     return 0;
 }
 
@@ -1043,7 +1113,15 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
 }
 
 static void mem_changed(struct mem *mem) {
+    mem_changed_range(mem, 0, 0);
+}
+static void mem_changed_range(struct mem *mem, page_t start, pages_t pages) {
     __atomic_add_fetch(&mem->mmu.changes, 1, __ATOMIC_SEQ_CST);
+#ifdef ENGINE_DYNARMIC
+    asbestos_mapping_changed(mem->mmu.asbestos, start, pages);
+#else
+    (void) start, (void) pages;
+#endif
     ish_diag_add(DIAG_MEM_CHANGED, 1);   // [FEAT-261027-15]
 #ifdef GUEST_ARM64
     mmu_tlbs_stale(&mem->mmu);
@@ -1329,6 +1407,9 @@ have_entry:
             watch_record_memptr(addr);
         }
     }
+    // The host's page has no permissions either: touching it would end the whole process.
+    if (entry != NULL && !(entry->flags & P_RWX))
+        return NULL;
     if (entry != NULL && (type == MEM_WRITE || type == MEM_WRITE_PTRACE)) {
         // if page is unwritable, well tough luck
         if (type != MEM_WRITE_PTRACE && !(entry->flags & P_WRITE))
@@ -1350,16 +1431,18 @@ have_entry:
             __atomic_fetch_and(&entry->flags, ~P_CODE, __ATOMIC_ACQ_REL);
             atomic_fetch_add_explicit(&st_wx_clears, 1, memory_order_relaxed);
             ish_diag_add(DIAG_WX_CLEARS, 1);   // [FEAT-261027-15] under the mem read lock
-            mem_changed(mem);
+            mem_changed_range(mem, page, 1);
             // Order the bump before the caller's store: a compiling thread
             // that observes the (torn) store bytes must also observe the
             // bump when it verifies.
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
         }
         // if page is cow, ~~milk~~ copy it
-        if (entry->flags & P_COW) {
+        while (entry->flags & P_COW) {
             void *copy = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+            if (copy == MAP_FAILED)
+                return NULL;
 
             read_wrunlock(&mem->lock);
 #ifndef NDEBUG
@@ -1391,12 +1474,17 @@ have_entry:
                     atomic_fetch_add(&anon_page_count, 1);
 #endif
                 pt_map(mem, page, 1, copy, 0, entry->flags &~ P_COW);
-                mem_changed(mem);
+                mem_changed_range(mem, page, 1);
             } else {
                 munmap(copy, PAGE_SIZE);
             }
             write_wrunlock(&mem->lock);
             read_wrlock(&mem->lock);
+            // Without the lock for a moment: another thread may have forked, and the page is to be copied once more, or it may
+            // be gone.
+            entry = mem_pt(mem, page);
+            if (entry == NULL || (type != MEM_WRITE_PTRACE && !(entry->flags & P_WRITE)))
+                return NULL;
         }
     }
 
@@ -1439,7 +1527,7 @@ int mmu_mark_code_page(struct mmu *mmu, page_t page) {
     unsigned old = __atomic_fetch_or(&entry->flags, P_CODE, __ATOMIC_ACQ_REL);
     if (old & P_CODE)
         return 0;
-    mem_changed(mem);
+    mem_changed_range(mem, page, 1);
     return 1;
 }
 
@@ -1473,6 +1561,14 @@ static struct mmu_ops mem_mmu_ops = {
     .translate = mem_mmu_translate,
     .translate_write_nofault = mem_mmu_translate_write_nofault,
 };
+
+bool mem_no_access(struct mem *mem, addr_t addr) {
+    read_wrlock(&mem->lock);
+    struct pt_entry *pt = mem_pt(mem, PAGE(addr));
+    bool none = pt != NULL && !(pt->flags & P_RWX);
+    read_wrunlock(&mem->lock);
+    return none;
+}
 
 int mem_segv_reason(struct mem *mem, addr_t addr) {
     struct pt_entry *pt = mem_pt(mem, PAGE(addr));

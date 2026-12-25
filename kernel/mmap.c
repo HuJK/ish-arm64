@@ -468,15 +468,14 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
         }
     } else {
         // fd must be valid
-        struct fd *fd = f_get(fd_no);
+        FD_HELD fd = f_get_retained(fd_no);
         if (fd == NULL)
             return _EBADF;
         if (fd->ops->mmap == NULL)
             return _ENODEV;
         if ((err = fd->ops->mmap(fd, current->mem, page, pages, offset, prot, flags)) < 0)
             return err;
-        mem_pt(current->mem, page)->data->fd = fd_retain(fd);
-        mem_pt(current->mem, page)->data->file_offset = offset;
+        mem_mapped_file(current->mem, page, fd, offset);
     }
     return page << PAGE_BITS;
 }

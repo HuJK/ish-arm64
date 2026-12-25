@@ -40,6 +40,8 @@ static bool exit_tgroup(struct task *task) {
         // firing into this group after it is freed - left for a later fix);
         // count them, and mark their slots gone so such a fire is recorded.
         ish_diag_timer_leak(group);
+        if (group->sid == group->leader->pid)
+            tty_leader_exits(group);
 
         // The group will be removed from its group and session by reap_if_zombie,
         // because fish tries to set the pgid to that of an exited but not reaped
@@ -78,7 +80,9 @@ noreturn void do_exit(int status) {
     // the group leader has finished exiting and the group struct may be
     // freed. Don't touch any shared state — just kill the host thread.
     if (current->exiting) {
-        current = NULL;
+        // The mm it was left with is given back in task_run_tlb_cleanup.
+        if (!current->mm_release_deferred)
+            current = NULL;
         pthread_exit(NULL);
     }
     // [T-ish-exit-valve-progress] From here on this thread is leaving; tell
@@ -239,6 +243,10 @@ noreturn void do_exit(int status) {
         struct task *self = current;
         current = NULL;  // Clear before destroy to prevent dangling access
         task_destroy(self);
+    } else {
+        // As soon as pids_lock is free the parent may reap this one, and the
+        // struct is freed while this thread still ends (task_run_tlb_cleanup).
+        current = NULL;
     }
     unlock(&pids_lock);
 
@@ -271,7 +279,8 @@ noreturn void do_exit_group(int status) {
 #endif
     // Leaked thread woke up after group already exited — bail silently.
     if (current->exiting) {
-        current = NULL;
+        if (!current->mm_release_deferred)
+            current = NULL;
         pthread_exit(NULL);
     }
     struct tgroup *group = current->group;

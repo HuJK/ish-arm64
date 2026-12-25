@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(_WIN32)
 #include <sys/auxv.h>
 #endif
 
@@ -35,6 +35,8 @@ __attribute__((constructor)) static void detect_host_sha512(void) {
     size_t n = sizeof(v);
     if (sysctlbyname("hw.optional.armv8_2_sha512", &v, &n, NULL, 0) == 0)
         ish_host_sha512 = v != 0;
+#elif defined(_WIN32)
+    ish_host_sha512 = px_has_sha512();
 #elif defined(__linux__) && defined(HWCAP_SHA512)
     ish_host_sha512 = (getauxval(AT_HWCAP) & HWCAP_SHA512) != 0;
 #endif

@@ -256,7 +256,7 @@ void fdtable_do_cloexec(struct fdtable *table) {
 
 dword_t sys_dup(fd_t f) {
     STRACE("dup(%d)", f);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     fd->refcount++;
@@ -266,7 +266,7 @@ dword_t sys_dup(fd_t f) {
 dword_t sys_dup3(fd_t f, fd_t new_f, int_t flags) {
     STRACE("dup3(%d, %d, %d)", f, new_f, flags);
     struct fdtable *table = current->files;
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     int err = fdtable_expand(table, new_f);
@@ -300,10 +300,12 @@ int fd_setflags(struct fd *fd, int flags) {
 
 dword_t sys_fcntl(fd_t f, dword_t cmd, addr_t arg) {
     struct fdtable *table = current->files;
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
+#ifndef GUEST_ARM64
     struct flock32_ flock32;
+#endif
     struct flock_ flock;
     fd_t new_f;
     int err;
@@ -338,6 +340,31 @@ dword_t sys_fcntl(fd_t f, dword_t cmd, addr_t arg) {
             STRACE("fcntl(%d, F_SETFL, %#x)", f, arg);
             return fd_setflags(fd, arg);
 
+#ifdef GUEST_ARM64
+        case F_GETLK_:
+        case F_SETLK_:
+        case F_SETLKW_: {
+            struct flock_arm64_ own;
+            STRACE("fcntl(%d, %d, %#llx)", f, cmd, (unsigned long long) arg);
+            if (user_read(arg, &own, sizeof(own)))
+                return _EFAULT;
+            flock = (struct flock_) {.type = own.type, .whence = own.whence, .start = own.start, .len = own.len, .pid = own.pid};
+            if (cmd != F_GETLK_)
+                return fcntl_setlk(fd, &flock, cmd == F_SETLKW_);
+            err = fcntl_getlk(fd, &flock);
+            if (err < 0)
+                return err;
+            own.type = flock.type;
+            // Of nobody's lock only the kind is changed.
+            if (flock.type != F_UNLCK_) {
+                own.whence = flock.whence;
+                own.start = flock.start;
+                own.len = flock.len;
+                own.pid = flock.pid;
+            }
+            return user_write(arg, &own, sizeof(own)) ? _EFAULT : err;
+        }
+#else
         case F_GETLK_:
             STRACE("fcntl(%d, F_GETLK, %#x)", f, arg);
             if (user_read(arg, &flock32, sizeof(flock32)))
@@ -379,14 +406,15 @@ dword_t sys_fcntl(fd_t f, dword_t cmd, addr_t arg) {
             flock.start = flock32.start;
             flock.len = flock32.len;
             flock.pid = flock32.pid;
-            return fcntl_setlk(fd, &flock, cmd == F_SETLKW64_);
+            return fcntl_setlk(fd, &flock, cmd == F_SETLKW_);
 
         case F_SETLK64_:
         case F_SETLKW64_:
             STRACE("fcntl(%d, F_SETLK%*s64, %#x)", f, cmd == F_SETLKW_, "W", arg);
             if (user_read(arg, &flock, sizeof(flock)))
                 return _EFAULT;
-            return fcntl_setlk(fd, &flock, cmd == F_SETLKW_);
+            return fcntl_setlk(fd, &flock, cmd == F_SETLKW64_);
+#endif
 
         default:
             STRACE("fcntl(%d, %d)", f, cmd);

@@ -109,11 +109,28 @@ dword_t sys_clock_settime(dword_t UNUSED(clock), addr_t UNUSED(tp)) {
     return _EPERM;
 }
 
-static void itimer_notify(struct task *task) {
+// The process may be on its way out: it is looked up, with pids_lock, by which it goes. Whoever frees this timer has pids_lock
+// and waits for the timer's lock, so that is not kept meanwhile.
+static void itimer_notify(void *process) {
+    struct timer *timer = timer_firing();
     struct siginfo_ info = {
         .code = SI_TIMER_,
     };
-    send_signal(task, SIGALRM_, info);
+    unlock(&timer->lock);
+    lock(&pids_lock);
+    // `dead`: the group is gone, and its number may be another's. Any thread that is still there will do.
+    struct pid *pid = timer->dead ? NULL : pid_get((pid_t_) (intptr_t) process);
+    if (pid != NULL && pid->task != NULL && pid->task->group != NULL) {
+        struct task *task;
+        list_for_each_entry(&pid->task->group->threads, task, group_links) {
+            if (!task->exiting && task->sighand != NULL) {
+                send_signal(task, SIGALRM_, info);
+                break;
+            }
+        }
+    }
+    unlock(&pids_lock);
+    lock(&timer->lock);
 }
 
 static int itimer_set(struct tgroup *group, int which, struct timer_spec spec, struct timer_spec *old_spec) {
@@ -123,7 +140,7 @@ static int itimer_set(struct tgroup *group, int which, struct timer_spec spec, s
     }
 
     if (!group->itimer) {
-        struct timer *timer = timer_new(CLOCK_REALTIME, (timer_callback_t) itimer_notify, current);
+        struct timer *timer = timer_new(CLOCK_REALTIME, itimer_notify, (void *) (intptr_t) current->tgid);
         if (IS_ERR(timer))
             return PTR_ERR(timer);
         group->itimer = timer;
@@ -672,7 +689,7 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
     STRACE("timerfd_settime(%d, %d, %#x, %#x)", f, flags, new_value_addr, old_value_addr);
     if (flags & ~(TIMER_ABSTIME_))
         return _EINVAL;
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (fd->ops != &timerfd_ops)
@@ -704,7 +721,7 @@ int_t sys_timerfd_settime(fd_t f, int_t flags, addr_t new_value_addr, addr_t old
 
 int_t sys_timerfd_gettime(fd_t f, addr_t curr_value_addr) {
     STRACE("timerfd_gettime(%d, %#x)", f, curr_value_addr);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (fd->ops != &timerfd_ops)

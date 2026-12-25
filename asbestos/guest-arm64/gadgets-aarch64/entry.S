@@ -65,8 +65,8 @@ NAME(fiber_enter):
  * fiber_ret_chain - Return from a block that wants to chain to another
  *
  * _pc contains either:
- *   - A fake_ip (bit 63 set): unchained, must return to main loop for dispatch
- *   - A block->code pointer (bit 63 clear): chained, can continue in JIT
+ *   - A fake_ip (bit FAKE_IP_BIT set): unchained, must return to main loop for dispatch
+ *   - A block->code pointer (bit FAKE_IP_BIT clear): chained, can continue in JIT
  *
  * This is the hot path for block transitions. Staying in JIT avoids the
  * expensive fiber_exit → main loop → fiber_enter round-trip.
@@ -80,8 +80,8 @@ fiber_ret_chain:
     str xzr, [_cpu, #LOCAL_last_block]
     b fiber_ret
 #else
-    // Check bit 63: if set, it's a fake_ip (unchained) → return to main loop
-    tbnz _pc, #63, fiber_ret
+    // Check bit FAKE_IP_BIT: if set, it's a fake_ip (unchained) → return to main loop
+    tbnz _pc, #FAKE_IP_BIT, fiber_ret
     // Check if we've been poked (timer interrupt pending)
     ldr x8, [_cpu, #CPU_poked_ptr]
     ldrb w8, [x8]

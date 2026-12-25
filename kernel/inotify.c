@@ -23,7 +23,7 @@ fd_t sys_inotify_init(void) {
 
 int_t sys_inotify_add_watch(fd_t inotify_f, addr_t path_addr, uint_t mask) {
     STRACE("inotify_add_watch(%d, 0x%x, %#x)", inotify_f, path_addr, mask);
-    struct fd *fd = f_get(inotify_f);
+    FD_HELD fd = f_get_retained(inotify_f);
     if (fd == NULL)
         return _EBADF;
     if (fd->ops != &inotify_ops)
@@ -34,7 +34,7 @@ int_t sys_inotify_add_watch(fd_t inotify_f, addr_t path_addr, uint_t mask) {
 
 int_t sys_inotify_rm_watch(fd_t inotify_f, int_t wd) {
     STRACE("inotify_rm_watch(%d, %d)", inotify_f, wd);
-    struct fd *fd = f_get(inotify_f);
+    FD_HELD fd = f_get_retained(inotify_f);
     if (fd == NULL)
         return _EBADF;
     if (fd->ops != &inotify_ops)

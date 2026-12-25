@@ -157,3 +157,13 @@ int platform_jit_alloc(size_t len, void **rw, void **rx) {
 void platform_jit_flush(void *rx, size_t len) {
     sys_icache_invalidate(rx, len);
 }
+
+void platform_name_servers(char *buf, size_t size) {
+    if (size > 0)
+        buf[0] = '\0';
+}
+
+bool platform_punch_hole(int fd, off_t at, off_t size) {
+    struct fpunchhole hole = {.fp_offset = at, .fp_length = size};
+    return fcntl(fd, F_PUNCHHOLE, &hole) == 0;
+}

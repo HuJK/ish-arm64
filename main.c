@@ -21,6 +21,12 @@
 #undef ISH_INTERNAL
 #include "xX_main_Xx.h"
 
+#if defined(__ANDROID__) && __ANDROID_API__ < 33
+// <execinfo.h> has nothing before API 33.
+static int backtrace(void **UNUSED(frames), int UNUSED(size)) { return 0; }
+static void backtrace_symbols_fd(void *const *UNUSED(frames), int UNUSED(size), int UNUSED(fd)) {}
+#endif
+
 // Thread-local JIT recovery state (defined in asbestos.c)
 extern __thread volatile sig_atomic_t in_jit;
 extern __thread volatile uint64_t jit_saved_pc;

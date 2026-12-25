@@ -9,6 +9,7 @@
 #define FIBER_CACHE_SIZE (1 << 12)  // 4096 entries
 #define FIBER_PAGE_HASH_SIZE (1 << 14)  // ~4-5 blocks per bucket on big programs; invalidation walks a bucket
 
+#ifndef ENGINE_DYNARMIC   // dynarmic/engine.c has its own
 struct asbestos {
     // there is one asbestos per address space
     struct mmu *mmu;
@@ -49,6 +50,7 @@ struct asbestos {
     wrlock_t jetsam_lock;
 #ifdef ISH_JIT
     void *jit_ctxs;             // guest-arm64/jit.c: per-module contexts of this address space
+    struct list all;            // of all address spaces (asbestos_drop_native)
 #endif
 };
 
@@ -88,10 +90,13 @@ struct fiber_block {
     uintptr_t native_entry;     // hot entry of the native code at code[0], 0 if none
     void *jit_ctx;              // PIC: module context the native code runs with (x29)
     unsigned jit_idx;           // PIC: its translation's slot in that context
+    uint8_t jit_half;           // 1 + the half of the code region its code is in, 0 for none
 #endif
 
     unsigned long code[];
 };
+
+#endif
 
 // High-bit tracing: detect emulation bugs that leave bits 32+ dirty in guest regs
 extern volatile bool g_trace_highbits;
@@ -99,6 +104,11 @@ extern volatile bool g_trace_highbits;
 // Create a new asbestos
 struct asbestos *asbestos_new(struct mmu *mmu);
 void asbestos_free(struct asbestos *asbestos);
+#ifdef ISH_JIT
+// Invalidates the blocks of every address space that have native code in a half of the JIT's region (block->jit_half), and
+// frees those that no thread can be in. What is busy is left for the next time.
+void asbestos_drop_native(int half);
+#endif
 
 // Invalidate all fiber blocks in pages start (inclusive) to end (exclusive).
 // Locks the asbestos. Should only be called by memory.c in conjunction with
@@ -106,5 +116,13 @@ void asbestos_free(struct asbestos *asbestos);
 void asbestos_invalidate_range(struct asbestos *asbestos, page_t start, page_t end);
 void asbestos_invalidate_page(struct asbestos *asbestos, page_t page);
 void asbestos_invalidate_all(struct asbestos *asbestos);
+#ifdef ENGINE_DYNARMIC
+// The mappings of these pages changed; pages 0 means any may have.
+void asbestos_mapping_changed(struct asbestos *asbestos, page_t start, pages_t pages);
+// Pages that held nothing hold something now.
+void asbestos_pages_mapped(struct asbestos *asbestos, page_t start, pages_t pages);
+// Before the whole address space is unmapped for good.
+void asbestos_detach_threads(struct asbestos *asbestos);
+#endif
 
 #endif

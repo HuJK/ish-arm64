@@ -31,6 +31,7 @@ static void establish_signal_handlers() {
     sigaddset(&sigact.sa_mask, platform_interrupt_signal());
     sigaction(platform_interrupt_signal(), &sigact, NULL);
     signal(SIGPIPE, SIG_IGN);
+    mem_survive_lost_files();
 }
 
 // copied from include/asm-generic/resource.h in the kernel

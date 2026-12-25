@@ -131,6 +131,12 @@ static int poll_real_refresh(struct poll *poll, struct fd *fd) {
                 first = pf;
             if (!pf->oneshot_fired)
                 types |= pf->types;
+#if HAVE_EPOLL
+            // Hangups are reported whatever was asked for. Without this a
+            // member that asks for nothing else looks like no member below.
+            if (!pf->oneshot_fired)
+                types |= POLL_HUP | POLL_ERR;
+#endif
         }
     }
     if (types != 0 && !poll_fd_wants_host(fd))
@@ -577,46 +583,11 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
                 res = _EINTR;
                 break;
             }
-            // Safety valve: if no thread in this process group has
-            // done real work for >60s and there are no live child
-            // processes, force exit. Catches V8/libuv exit cleanup
-            // hangs where the event loop spins idle forever.
-            //
-            // Exceptions:
-            //   - pid 1 (init): legitimately idles, killing halts the system
-            //   - processes with a controlling TTY: interactive shells idle
-            //     waiting for user input and must not be killed
-            if (current->pid != 1 && current->group->tty == NULL) {
-                struct timespec _now;
-                clock_gettime(CLOCK_MONOTONIC, &_now);
-                uint64_t now_ns = (uint64_t)_now.tv_sec * 1000000000ULL + _now.tv_nsec;
-                uint64_t last = atomic_load_explicit(
-                    &current->group->last_progress_ns, memory_order_relaxed);
-                int64_t idle_s = (int64_t)(now_ns - last) / 1000000000LL;
-                if (idle_s >= 60) {
-                    bool has_live_children = false;
-                    int thread_count = 0;
-                    lock(&pids_lock);
-                    lock(&current->group->lock);
-                    struct task *t_iter;
-                    list_for_each_entry(&current->group->threads, t_iter, group_links) {
-                        thread_count++;
-                        struct task *child;
-                        list_for_each_entry(&t_iter->children, child, siblings) {
-                            if (child->group != current->group && !child->zombie)
-                                has_live_children = true;
-                        }
-                    }
-                    unlock(&current->group->lock);
-                    unlock(&pids_lock);
-                    if (!has_live_children) {
-                        if (ish_exec_trace())
-                            printk("SAFETY-VALVE[poll]: pid=%d idle %llds, %d threads → exit_group\n",
-                                   current->pid, (long long)idle_s, thread_count);
-                        do_exit_group(0);
-                    }
-                }
-            }
+            // There was a "safety valve" here that ended a program without a
+            // terminal and children which had waited for 60 s, as futex_wait()
+            // had one (see there). To wait is what a server does; and it ended
+            // the program with poll_->lock held, which closing its descriptors
+            // takes again: it hung for good, and SIGKILL did not end it.
             if (timeout != NULL) {
                 // Timed wait: subtract elapsed time
                 timeout->tv_sec -= 1;
@@ -771,14 +742,18 @@ static int real_poll_init(struct real_poll *real) {
 static int real_poll_wait(struct real_poll *real, struct real_poll_event *events, int max, struct timespec *timeout) {
     int timeout_millis = -1;
     if (timeout != NULL)
-        timeout_millis = timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000;
+        timeout_millis = timeout->tv_sec * 1000 + (timeout->tv_nsec + 999999) / 1000000;  // never early
     return epoll_wait(real->fd, (struct epoll_event *) events, max, timeout_millis);
 }
 
 static int real_poll_update(struct real_poll *real, int fd, int types, void *data) {
     types &= ~EPOLLONESHOT;
-    if (types == 0)
-        return epoll_ctl(real->fd, EPOLL_CTL_DEL, fd, NULL);
+    if (types == 0) {
+        // It may not be registered: a fired oneshot, or a file or folder, which
+        // epoll does not take at all (EPERM). kqueue has no error for that either.
+        int err = epoll_ctl(real->fd, EPOLL_CTL_DEL, fd, NULL);
+        return err < 0 && (errno == ENOENT || errno == EPERM) ? 0 : err;
+    }
     struct epoll_event epevent = {.events = types, .data.ptr = data};
     int err = epoll_ctl(real->fd, EPOLL_CTL_MOD, fd, &epevent);
     if (err < 0 && errno == ENOENT)

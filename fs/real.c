@@ -28,6 +28,7 @@
 #include "fs/fake.h"
 #include "fs/tty.h"
 #include "util/fchdir.h"
+#include "platform/platform.h"
 
 static int getpath(int fd, char *buf) {
 #if defined(__linux__)
@@ -397,7 +398,7 @@ int realfs_map(int real_fd, off_t base, off_t size, struct mem *mem, page_t star
     size_t map_size = (pages * PAGE_SIZE) + correction;
 
     // Check if the mapping extends beyond the file size.
-    if (size >= 0 && (off_t)(real_offset + map_size) > base + size) {
+    if (!PLATFORM_MMAP_PAST_EOF && size >= 0 && (off_t)(real_offset + map_size) > base + size) {
         // For MAP_SHARED writable mappings, use a direct file-backed mmap.
         // The host kernel handles beyond-EOF correctly: writes within the
         // file are flushed on munmap, and the zero-filled region between
@@ -679,7 +680,12 @@ static int flock_proxy_dir_use(const char *base) {
     return 1;
 }
 
+static char flock_base[PATH_MAX];
+void realfs_set_temp_dir(const char *base) { snprintf(flock_base, sizeof(flock_base), "%s", base); }
+
 static void flock_proxy_dir_init(void) {
+    if (flock_proxy_dir_use(flock_base))
+        return;
     // Every candidate is verified: TMPDIR may be unset (a process started from a
     // background context gets no environment at all) or may name a directory the
     // sandbox does not let us write, and blindly falling back to /tmp puts
@@ -692,6 +698,10 @@ static void flock_proxy_dir_init(void) {
     char buf[PATH_MAX];
     if (confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf)) > 0
             && flock_proxy_dir_use(buf))
+        return;
+#endif
+#if defined(_WIN32)
+    if (flock_proxy_dir_use(getenv("TEMP")))
         return;
 #endif
     if (flock_proxy_dir_use("/tmp"))

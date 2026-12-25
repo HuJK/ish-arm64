@@ -39,7 +39,7 @@
 .endm
 
 .macro .type_compat type:vararg
-#if !__APPLE__
+#if !__APPLE__ && !defined(_WIN32)
     .type \type
 #endif
 .endm

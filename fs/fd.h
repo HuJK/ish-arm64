@@ -88,9 +88,9 @@ struct fd {
             bool policy_receives;
             // SO_MARK, for sock_policy_hook.
             uint32_t mark;
-            // The name server the guest asked for last, while the app's
-            // answers in its place (sock_set_dns_relay); family 0 for none.
-            struct sockaddr_in6 dns_peer;
+            // The last address of the guest's that sock_policy_hook changed,
+            // and to what (both AF_INET or both AF_INET6); family 0: none.
+            struct sockaddr_in6 meant, sent;
             // AF_VSOCK (fs/vsock.h): the name bind() gave it, its port, and the port of who it is connected to.
             struct vsock_name *vsock;
             uint32_t vsock_port, vsock_peer;
@@ -245,6 +245,13 @@ struct fd *fdtable_get(struct fdtable *table, fd_t f);
 
 struct fd *f_get(fd_t f);
 struct fd *f_get_retained(fd_t f);
+// A variable that holds such a reference until the function is left. For every call that may wait: another thread may close
+// the number meanwhile, and the call goes on with what it has, as in Linux.
+static inline void fd_put_held(struct fd **fd) {
+    if (*fd != NULL)
+        fd_close(*fd);
+}
+#define FD_HELD __attribute__((cleanup(fd_put_held))) struct fd *
 // steals a reference to the fd, gives it to the table on success and destroys it on error
 // flags is checked for O_CLOEXEC and O_NONBLOCK
 fd_t f_install(struct fd *fd, int flags);

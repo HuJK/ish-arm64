@@ -1,15 +1,27 @@
 // Native JIT for the ARM64 guest -- see jit.h. Built only with -Djit=true.
 
-#if !defined(__APPLE__) || !defined(__aarch64__)
-#error "the ARM64 JIT needs an Apple arm64 host (MAP_JIT)"
+#if !defined(__aarch64__)
+#error "the ARM64 JIT needs an arm64 host"
 #endif
 
+#if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <mach/mach.h>
+#else
+#define TARGET_OS_OSX 0     // MAP_JIT is macOS's only
+#endif
+#if defined(_WIN32)
+// No fnmatch.h and dlfcn.h there. Only the use of AOT images and their recorder ask for them.
+typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;
+static int dladdr(const void *at, Dl_info *info) { (void) at, (void) info; return 0; }
+static int fnmatch(const char *pattern, const char *name, int flags) { (void) flags; return strcmp(pattern, name); }
+#else
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
 #include <fnmatch.h>
-#include <libkern/OSCacheControl.h>
-#include <mach/mach.h>
-#include <mach/mach_time.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -17,8 +29,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/ucontext.h>
 #include "kernel/diag.h"
+#include "asbestos/fake_ip.h"
+#include "platform/platform.h"
+#include "platform/host_context_aarch64.h"
 #include "asbestos/guest-arm64/jit.h"
 #include "asbestos/guest-arm64/aot.h"
 #include "asbestos/asbestos.h"
@@ -72,24 +86,56 @@ static _Atomic uint64_t st_find_ticks;   // jit_ticks() spent in aot_lookup()
 
 // ---------------------------------------------------------------- code region
 //
-// One region, bump-allocated and never freed; branches between native code
+// One region: the stubs, for good, then two halves that are bump-allocated in
+// turn. When one is full the other takes over, and the blocks with code in the
+// full one are dropped (jit_drain()): they are translated again if they run
+// again. A half is written anew once no block has code in it. Until the other
+// half is free, what is compiled runs as gadgets. Branches between native code
 // and to the exit stub stay within +-128MB. Every write goes through
 // install_code() / patch_insn(), so the code is only ever written through
 // `region + rw_delta`:
 // - MAP_JIT (macOS): rw_delta = 0 and the thread toggles the region between
 //   writable and executable (pthread_jit_write_protect_np).
-// - Dual mapping (iOS, or ISH_JIT_DUALMAP=1 on macOS): a second, writable
-//   view of the same pages; the executable view is never writable.
+// - Dual mapping (iOS, or ISH_JIT_DUALMAP=1 on macOS; Linux, Android and
+//   Windows): a second, writable view of the same pages; the executable view
+//   is never writable.
 
 #define REGION_SIZE (120u << 20)
 static uint8_t *region;   // executable view
 static intptr_t rw_delta; // writable view - executable view
 static bool dual_map;
-static _Atomic size_t region_used;
-static _Atomic bool region_full;   // an allocation failed: what came after runs as gadgets
+static struct {
+    size_t start, size;
+    _Atomic size_t used;
+    _Atomic long blocks;      // that have code in it, or are getting some
+} half[2];                    // half[0] is everything until split_region()
+static _Atomic int cur_half;
+static _Atomic bool region_split;
+static _Atomic bool region_full;   // an allocation failed, and nothing took over (yet)
+static _Atomic int drain_half;     // 1 + the half whose blocks are to go, 0 for none
+static _Atomic uint64_t st_switches;
+static __thread int own_half;      // where the block this thread translates gets its code
+
+static size_t region_used_bytes(void) {
+    size_t n = half[0].start;
+    for (int i = 0; i < 2; i++)
+        n += half[i].used < half[i].size ? half[i].used : half[i].size;
+    return n;
+}
+static int half_of(uintptr_t code) {
+    for (int i = 0; i < 2; i++)
+        if (code - (uintptr_t) region - half[i].start < half[i].size)
+            return i;
+    return -1;
+}
 
 #ifndef ISH_JIT_NO_EMIT   // AOT-only builds never map executable memory
 static bool map_dual(void) {
+#if !defined(__APPLE__)
+    void *rw, *rx;
+    if (platform_jit_alloc(REGION_SIZE, &rw, &rx) != 0)
+        return false;
+#else
     void *rw = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (rw == MAP_FAILED)
         return false;
@@ -106,6 +152,7 @@ static bool map_dual(void) {
         munmap(rw, REGION_SIZE);
         return false;
     }
+#endif
     region = (uint8_t *) rx;
     rw_delta = (intptr_t) rw - (intptr_t) rx;
     dual_map = true;
@@ -128,12 +175,26 @@ static bool map_jit(void) {
 #endif
 
 static uint8_t *region_alloc(size_t bytes) {
-    size_t off = atomic_fetch_add(&region_used, (bytes + 15) & ~(size_t) 15);
-    if (off + bytes > REGION_SIZE) {
+    int h = own_half;
+    size_t off = atomic_fetch_add(&half[h].used, (bytes + 15) & ~(size_t) 15);
+    if (off + bytes > half[h].size) {
         region_full = true;
         return NULL;
     }
-    return region + off;
+    return region + half[h].start + off;
+}
+
+// After the stubs.
+static void split_region(void) {
+    size_t start = (half[0].used + 4095) & ~(size_t) 4095, size = (REGION_SIZE - start) / 2 & ~(size_t) 4095;
+    const char *less = getenv("ISH_JIT_HALF_KB");      // to try what happens when it is full
+    size_t limit = less ? (size_t) atoi(less) << 10 : size;
+    for (int i = 0; i < 2; i++) {
+        half[i].start = start + i * size;
+        half[i].size = limit < size ? limit : size;
+        half[i].used = 0;
+    }
+    region_split = true;
 }
 
 // MAP_JIT W^X is per thread and only this thread's fiber runs its native
@@ -165,7 +226,7 @@ void jit_exec_ready(void) {
 static void install_code(uint8_t *dst, const uint32_t *src, size_t n) {
     jit_write_begin();
     memcpy(dst + rw_delta, src, n * 4);
-    sys_icache_invalidate(dst, n * 4);
+    platform_jit_flush(dst, n * 4);
     atomic_fetch_add_explicit(&st_bytes, n * 4, memory_order_relaxed);
 }
 
@@ -182,7 +243,7 @@ static void patch_insn(uint32_t *site, uint32_t insn) {
 #endif
     jit_write_begin();
     __atomic_store_n((uint32_t *) ((uint8_t *) site + rw_delta), insn, __ATOMIC_RELEASE);
-    sys_icache_invalidate(site, 4);
+    platform_jit_flush(site, 4);
 #if TARGET_OS_OSX
     if (!was_writable)
         jit_exec_ready();
@@ -196,6 +257,10 @@ static inline bool fits(int64_t v, int bits) { return v >= -(1LL << (bits - 1)) 
 
 #define ENC_B(off) (0x14000000u | ((uint32_t) ((off) >> 2) & 0x3ffffff))
 #define NOP 0xD503201Fu
+// tbz (nz = 0) / tbnz of a bit of xRt; the offset is patched in.
+#define ENC_TB(nz, bit, rt) (0x36000000u | (uint32_t) ((bit) >> 5) << 31 | (uint32_t) (nz) << 24 | (uint32_t) ((bit) & 31) << 19 | (rt))
+// What jit_chain_refused() marks a slot with, beside FAKE_IP_BIT: a bit no guest address has, nor a pointer of the host's.
+#define ALT_BIT (FAKE_IP_BIT == 63 ? 62 : 54)
 
 static void jit_segment_installed(struct fiber_block *b, const struct jit_units *U, unsigned first,
                                   unsigned end, const uint8_t *code, unsigned words);
@@ -1166,6 +1231,16 @@ static struct loopmap *loopmaps;
 static unsigned nloopmaps, cap_loopmaps;
 static pthread_mutex_t loopmap_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static void loopmap_forget(uintptr_t lo, uintptr_t hi) {
+    pthread_mutex_lock(&loopmap_lock);
+    unsigned n = 0;
+    for (unsigned i = 0; i < nloopmaps; i++)
+        if (loopmaps[i].lo < lo || loopmaps[i].lo >= hi)
+            loopmaps[n++] = loopmaps[i];
+    nloopmaps = n;
+    pthread_mutex_unlock(&loopmap_lock);
+}
+
 static void loopmap_add(uintptr_t lo, uintptr_t hi, const struct em *e) {
     pthread_mutex_lock(&loopmap_lock);
     if (nloopmaps == cap_loopmaps) {
@@ -1330,7 +1405,8 @@ bool jit_chain_ok(struct fiber_block *from, int i, struct fiber_block *to) {
     if (lit == LINK_UNSET && (!writable || link_off))
         return true;   // never linked (read-only AOT code, or links off): the branch falls through
     uintptr_t target = link_target(from, to);
-    if (!target)
+    // Each half goes on its own.
+    if (!target || (writable && half_of(target) != half_of((uintptr_t) site)))
         return false;
     int64_t d = (int64_t) target - (int64_t) (uintptr_t) site;
     if (lit == LINK_UNSET) {
@@ -1345,15 +1421,15 @@ bool jit_chain_ok(struct fiber_block *from, int i, struct fiber_block *to) {
 }
 
 bool jit_chain_refused(struct fiber_block *from, int i, struct fiber_block *to) {
-    // The slot stays unchained (bit 63, the guest address below: the gadgets
-    // and the run loop read it as before); bit 62 tells from's native code to
+    // The slot stays unchained (FAKE_IP_BIT, the guest address below: the gadgets
+    // and the run loop read it as before); ALT_BIT tells from's native code to
     // enter the successor recorded in from's context slot instead.
     struct jit_ctx *ctx = from->jit_ctx;
     if (!pic_on || !ctx || !from->native_link[i] || !from->jump_ip[i] ||
         __atomic_load_n(&ctx->slot[from->jit_idx].blk, __ATOMIC_ACQUIRE) != from)
         return false;
     __atomic_store_n(&ctx_far(ctx, from->jit_idx)->alt[i], (uintptr_t) to->code, __ATOMIC_RELEASE);
-    __atomic_store_n(from->jump_ip[i], *from->jump_ip[i] | 1UL << 62, __ATOMIC_RELEASE);
+    __atomic_store_n(from->jump_ip[i], *from->jump_ip[i] | 1UL << ALT_BIT, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1516,7 +1592,7 @@ static void make_stubs(void) {
             put(e, 0x1200054Bu);                                                         // and w11, w10, #3
             put(e, 0x7100097Fu);                                                         // cmp w11, #2
             unsigned plain1 = e->n; put(e, 0x54000000u);                                 // b.eq plain
-            unsigned plain2 = e->n; put(e, 0xB6F00009u);                                 // tbz x9, #62, plain
+            unsigned plain2 = e->n; put(e, ENC_TB(0, ALT_BIT, 9));                                 // tbz x9, #ALT_BIT, plain
             put(e, 0x53027D4Cu);                                                         // lsr w12, w10, #2
             put(e, 0x8B0C058Cu);                                                         // add x12, x12, x12, lsl #1
             put(e, 0xCB0C0FACu);                                                         // sub x12, x29, x12, lsl #3
@@ -1551,7 +1627,7 @@ static void make_stubs(void) {
 // from it in x9.
 static void emit_chain_outlined(struct em *e, struct fiber_block *b, unsigned long *slot, int link) {
     ldr_block(e, 9, (unsigned) ((char *) slot - (char *) b));
-    unsigned to_unch = e->n; put(e, 0xB7F80009u);                     // tbnz x9, #63, unchained
+    unsigned to_unch = e->n; put(e, ENC_TB(1, FAKE_IP_BIT, 9));                     // tbnz x9, #FAKE_IP_BIT, unchained
     unsigned to_poke = ~0u;
     if (!e->chain_fwd) {   // forward edges do not count (see emit_chain_ex)
         put(e, 0x110005EFu);                                           // add w15, w15, #1
@@ -1617,7 +1693,7 @@ static void emit_chain_ex(struct em *e, struct fiber_block *b, unsigned long *sl
         if (self_loop) emit_canon(e);
     }
     ldr_block(e, 9, slot_off);
-    unsigned to_unch = e->n; put(e, 0xB7F80009u);                 // tbnz x9, #63, unchained
+    unsigned to_unch = e->n; put(e, ENC_TB(1, FAKE_IP_BIT, 9));                 // tbnz x9, #FAKE_IP_BIT, unchained
     if (pic_on && reg_cycle) {
         // Direct link: jit_link() turns this branch into `b <successor's hot
         // entry>` (an AOT image has it from the start) and records the target,
@@ -1666,7 +1742,7 @@ static void emit_chain_ex(struct em *e, struct fiber_block *b, unsigned long *sl
     if (reg_cycle) {
         if (self_loop) emit_canon(e);
         ldr_block(e, 9, slot_off);
-        unsigned unch2 = e->n; put(e, 0xB7F80009u);                              // tbnz x9, #63, unchained
+        unsigned unch2 = e->n; put(e, ENC_TB(1, FAKE_IP_BIT, 9));                              // tbnz x9, #FAKE_IP_BIT, unchained
         put(e, 0xF8400000u | ((uint32_t) (boff & 0x1ff) << 12) | (9u << 5) | 11);   // ldur x11, [x9, #addr-code]
         put(e, 0xF9000000u | ((CPU_pc / 8) << 10) | (1u << 5) | 11);             // str x11, [x1, #pc]
         put(e, 0xD1000000u | (FIBER_BLOCK_code << 10) | (9u << 5) | 8);          // sub x8, x9, #code
@@ -1716,7 +1792,7 @@ static void emit_ret(struct em *e, struct fiber_block *b, int rn) {
     put(e, 0xEB09015Fu);                                                         // cmp x10, x9
     unsigned miss2 = e->n; put(e, 0x54000001u);                                  // b.ne miss
     put(e, 0xF940099Cu);                                                         // ldr x28, [x12, #16]
-    unsigned unch = e->n; put(e, 0xB7F8001Cu);                                   // tbnz x28, #63, unchained
+    unsigned unch = e->n; put(e, ENC_TB(1, FAKE_IP_BIT, 28));                                   // tbnz x28, #FAKE_IP_BIT, unchained
     if (n_pinned) {
         // successor native: straight into its hot entry
         int ne = (int) offsetof(struct fiber_block, native_entry) - (int) offsetof(struct fiber_block, code);
@@ -1794,14 +1870,14 @@ static void emit_block_cache_lookup(struct em *e, unsigned *miss1, unsigned *mis
 }
 
 // PIC, at a block end's `unchained` exit with the slot in x9: a slot
-// jit_chain_refused() marked (bit 62) has a successor whose native code is
+// jit_chain_refused() marked (ALT_BIT) has a successor whose native code is
 // not the one the direct link goes to, recorded in this translation's
 // context slot (alt[link]). Enter it (natively or through its gadgets, at
 // `generic`); without one, fall through to the exit.
 static void emit_refused_edge(struct em *e, unsigned generic, int link) {
     if (link < 0 || link > 1)
         return;
-    unsigned plain = e->n; put(e, 0xB6F00009u);                              // tbz x9, #62, plain
+    unsigned plain = e->n; put(e, ENC_TB(0, ALT_BIT, 9));                              // tbz x9, #ALT_BIT, plain
     ldr_far(e, 10, far_off(e->idx, offsetof(struct jit_far, alt) + 8 * (unsigned) link));   // x10 = far.alt[link]
     unsigned none = e->n; put(e, 0xB400000Au);                               // cbz x10, plain
     put(e, 0xAA0A03E9u);                                                     // mov x9, x10
@@ -2169,6 +2245,7 @@ struct reg_entry {
     struct reg_entry *next;
     uint64_t hash;
     unsigned nkey, nseg, idx;
+    int mod, half;
     uint32_t *link[2];
     struct { unsigned pos; uint8_t *code; struct rec_seg *rec; } *seg;
     uint32_t key[];
@@ -2303,6 +2380,10 @@ static bool one_mapping(const struct jit_units *U, int mod, uint64_t base) {
 }
 
 void jit_block_free(struct fiber_block *b) {
+    if (b->jit_half != 0) {
+        atomic_fetch_sub(&half[b->jit_half - 1].blocks, 1);
+        b->jit_half = 0;
+    }
     struct jit_ctx *ctx = b->jit_ctx;
     if (!ctx || !pic_on)
         return;
@@ -2362,6 +2443,9 @@ static uint8_t *mod_aot_known;
 static uint64_t *mod_same, *mod_family;   // per module: bit i = aot_images[i] is its build / of its family (reg_lock)
 static uint64_t *mod_blocks, *mod_hits, *mod_moved;   // per module: blocks translated or looked up, AOT installs,
                                                      // of which from an image of another version
+// Indices of translations that are gone, for others of the module (reg_lock).
+struct free_idx { struct free_idx *next; unsigned idx; };
+static struct free_idx **mod_free_idx;
 static unsigned mod_next_cap;
 
 // ---- AOT images (asbestos/guest-arm64/aot.h)
@@ -2466,9 +2550,12 @@ static bool mod_tables_fit(int mod) {   // reg_lock held
     if (same) mod_same = same;
     uint64_t *family = realloc(mod_family, cap * sizeof(*family));
     if (family) mod_family = family;
-    if (!idx || !img || !known || !blocks || !hits || !moved || !same || !family)
+    struct free_idx **unused = realloc(mod_free_idx, cap * sizeof(*unused));
+    if (unused) mod_free_idx = unused;
+    if (!unused || !idx || !img || !known || !blocks || !hits || !moved || !same || !family)
         return false;
     memset(mod_next_idx + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*idx));
+    memset(mod_free_idx + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*unused));
     memset(mod_aot + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*img));
     memset(mod_aot_known + mod_next_cap, 0, cap - mod_next_cap);
     memset(mod_blocks + mod_next_cap, 0, (cap - mod_next_cap) * sizeof(*blocks));
@@ -2933,10 +3020,89 @@ static const struct aot_trans *aot_lookup(int mod, const struct fiber_block *b, 
     return t;
 }
 
+static unsigned take_idx(int mod) {
+    if (!mod_tables_fit(mod))
+        return CTX_MAX;
+    struct free_idx *f = mod_free_idx[mod];
+    if (f == NULL)
+        return mod_next_idx[mod]++;
+    unsigned idx = f->idx;
+    mod_free_idx[mod] = f->next;
+    free(f);
+    return idx;
+}
+
+// The block gets its code from the half in use, which therefore stays. With reg_lock.
+static void join_half(struct fiber_block *b) {
+    own_half = cur_half;
+    b->jit_half = (uint8_t) (own_half + 1);
+    atomic_fetch_add(&half[own_half].blocks, 1);
+}
+
+// A half is full: the other one takes over if no block has code there any more. Without reg_lock.
+static void switch_half(int full) {
+    if (!region_split)
+        return;
+    pthread_mutex_lock(&reg_lock);
+    int other = 1 - full;
+    if (cur_half == full && half[other].blocks == 0) {
+        for (size_t i = 0; reg_table && i < REG_BUCKETS; i++) {
+            for (struct reg_entry **at = &reg_table[i]; *at; ) {
+                struct reg_entry *r = *at;
+                if (r->half != other) {
+                    at = &r->next;
+                    continue;
+                }
+                *at = r->next;
+                struct free_idx *f = malloc(sizeof(*f));
+                if (f) {
+                    f->idx = r->idx;
+                    f->next = mod_free_idx[r->mod];
+                    mod_free_idx[r->mod] = f;
+                }
+                free(r->seg);
+                free(r);
+            }
+        }
+        uintptr_t start = (uintptr_t) region + half[other].start;
+        loopmap_forget(start, start + half[other].size);
+        half[other].used = 0;
+        cur_half = other;
+        region_full = false;
+        atomic_fetch_add(&st_switches, 1);
+        drain_half = full + 1;
+    } else if (cur_half == full) {
+        drain_half = other + 1;
+    }
+    pthread_mutex_unlock(&reg_lock);
+}
+
+// Called by threads between two runs of guest code, with no lock held.
+void jit_drain(void) {
+    int which = drain_half;
+    if (which == 0)
+        return;
+    static _Atomic uint64_t next;
+    uint64_t now = jit_ticks(), due = next, hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    // What runs or is being compiled right now stays for another time.
+    if (now < due || !atomic_compare_exchange_strong(&next, &due, now + hz / 200))
+        return;
+    asbestos_drop_native(which);
+    if (half[which - 1].blocks == 0) {
+        atomic_compare_exchange_strong(&drain_half, &which, 0);
+        if (region_full)
+            switch_half(cur_half);
+    }
+}
+
 // Translate b, or install an earlier translation with the same key.
 static void jit_translate(struct fiber_block *b, const struct jit_units *U, struct em *e, uint32_t *key) {
     e->record = false;
     if (!pic_on) {
+        pthread_mutex_lock(&reg_lock);
+        join_half(b);
+        pthread_mutex_unlock(&reg_lock);
         jit_native(b, U, e);
         return;
     }
@@ -3006,11 +3172,13 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
         reg_table = calloc(REG_BUCKETS, sizeof(*reg_table));
     struct reg_entry *r = reg_table ? reg_table[h & (REG_BUCKETS - 1)] : NULL;
     for (; r; r = r->next)
-        if (r->hash == h && r->nkey == nkey && !memcmp(r->key, key, nkey * 4))
+        if (r->hash == h && r->nkey == nkey && r->half == cur_half && !memcmp(r->key, key, nkey * 4))
             break;
     unsigned idx = 0;
     if (!r && reg_table)
-        idx = mod_tables_fit(mod) ? mod_next_idx[mod]++ : CTX_MAX;
+        idx = take_idx(mod);
+    if (reg_table)
+        join_half(b);
     pthread_mutex_unlock(&reg_lock);
     if (r) {
         reg_install(b, ctx, r);
@@ -3039,6 +3207,8 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
     r->hash = h;
     r->nkey = nkey;
     r->idx = idx;
+    r->mod = mod;
+    r->half = own_half;
     r->link[0] = b->native_link[0];
     r->link[1] = b->native_link[1];
     r->nseg = e->ninst;
@@ -3061,12 +3231,12 @@ bool jit_crash_sync(void *ucontext) {
     if (!region || n_pinned <= 0)
         return false;
     ucontext_t *uc = ucontext;
-    uintptr_t pc = uc->uc_mcontext->__ss.__pc;
+    uintptr_t pc = host_ctx_aarch64_pc(uc);
     const struct aot_module *img = NULL;
     bool in_region = pc >= (uintptr_t) region && pc < (uintptr_t) region + REGION_SIZE;
     if (!in_region && !in_aot_text(pc, &img))
         return false;
-    char *cpu = (char *) uc->uc_mcontext->__ss.__x[1];
+    char *cpu = (char *) host_ctx_aarch64_reg(uc, 1);
     // Faults only happen at guest accesses, which in a loop block are all in
     // the promoted body. (Blocking lock: this runs in a signal handler, but
     // only for faults inside native code, never from within loopmap_add.)
@@ -3090,10 +3260,10 @@ bool jit_crash_sync(void *ucontext) {
         bool donor = false;
         for (unsigned k = 0; k < lm.n; k++) donor |= lm.d[k] == pin_guest[i];
         if (!donor)
-            *(uint64_t *) (cpu + greg_off(pin_guest[i])) = uc->uc_mcontext->__ss.__x[pin_host[i]];
+            *(uint64_t *) (cpu + greg_off(pin_guest[i])) = host_ctx_aarch64_reg(uc, pin_host[i]);
     }
     for (unsigned k = 0; k < lm.n; k++)
-        *(uint64_t *) (cpu + greg_off(lm.g[k])) = uc->uc_mcontext->__ss.__x[lm.h[k]];
+        *(uint64_t *) (cpu + greg_off(lm.g[k])) = host_ctx_aarch64_reg(uc, lm.h[k]);
     return true;
 }
 
@@ -3359,7 +3529,7 @@ static void rec_write(const char *path) {
     fprintf(f, "{\"header\": {\"abi\": %u, \"prologue_words\": %d, \"entry_off\": %lu, \"n_pinned\": %d, "
             "\"region_full\": %s, \"region_used\": %zu, \"exit_stub\": [",
             jit_abi(), prologue_words, (unsigned long) entry_off(), n_pinned, region_full ? "true" : "false",
-            region_full ? (size_t) REGION_SIZE : (size_t) region_used);
+            region_used_bytes());
     for (unsigned i = 0; i < exit_stub_words; i++)
         fprintf(f, "%s%u", i ? ", " : "", ((uint32_t *) exit_stub)[i]);
     fprintf(f, "], \"stubs\": [");
@@ -3523,8 +3693,10 @@ size_t jit_describe(char *buf, size_t size) {
     OUT("mode: %s\n", mode);
     if (jit_on && !aot_only)
         OUT("code region: %.1f of %u MB used%s\n",
-            (region_full ? REGION_SIZE : (size_t) region_used) / 1048576.0, REGION_SIZE >> 20,
+            region_used_bytes() / 1048576.0, REGION_SIZE >> 20,
             region_full ? " (full: blocks compiled since run as gadgets)" : "");
+    if (st_switches)
+        OUT("code region: begun anew %llu times\n", (unsigned long long) st_switches);
     OUT("AOT: %s (echo on|off > /proc/ish/jit; affects blocks compiled afterwards, i.e. new processes)\n",
         aot_off ? "off" : "on");
     OUT("blocks translated or looked up: %llu, AOT installs: %llu (moved: %llu, with pc-relative immediates "
@@ -3576,7 +3748,7 @@ void jit_report(void) {
     if (dump) {
         FILE *f = fopen(dump, "wb");
         if (f) {
-            uint64_t base = (uint64_t) (uintptr_t) region, used = region_used;
+            uint64_t base = (uint64_t) (uintptr_t) region, used = region_split ? REGION_SIZE : region_used_bytes();
             fwrite(&base, 8, 1, f);
             fwrite(&used, 8, 1, f);
             fwrite(region, 1, used, f);
@@ -3626,7 +3798,12 @@ static void jit_init(void) {
     pin_on = !env_off("ISH_JIT_PIN");
     // AOT images are PIC code, so PIC is the default once one is linked in.
     const char *pic = getenv("ISH_JIT_PIC");
+#if defined(__APPLE__)
     pic_on = pic ? pic[0] == '1' : have_images;
+#else
+    // As fast, and a program that starts finds the code of the last one that ran the same library.
+    pic_on = !(pic && pic[0] == '0');
+#endif
     if (!have_region)
         pic_on = true;
     pin_init(pin_on);
@@ -3634,9 +3811,13 @@ static void jit_init(void) {
     rec_file = pic_on && have_region ? getenv("ISH_JIT_RECORD") : NULL;
     rec_mod = getenv("ISH_JIT_RECORD_MOD") ? getenv("ISH_JIT_RECORD_MOD") : "ld-musl";
     if (have_region) {
+        half[0].size = REGION_SIZE;
         make_exit_stub();
         if (pic_on && n_pinned && !env_off("ISH_JIT_STUBS"))
             make_stubs();
+        // A recording is of everything that ran.
+        if (!rec_file)
+            split_region();
         jit_exec_ready();
     }
     if (pic_on)
@@ -3713,6 +3894,7 @@ void jit_block_init(struct fiber_block *b) {
     b->native_entry = 0;
     b->jit_ctx = NULL;
     b->jit_idx = 0;
+    b->jit_half = 0;
 }
 
 void jit_block(struct fiber_block *b, struct jit_units *U) {
@@ -3722,6 +3904,8 @@ void jit_block(struct fiber_block *b, struct jit_units *U) {
     if (cm_on)
         cm_block(b);
     jit_translate(b, U, &scratch->em, scratch->key);
+    if (region_full && b->jit_half != 0)
+        switch_half(b->jit_half - 1);
     atomic_fetch_add_explicit(&st_ticks, jit_ticks() - t0, memory_order_relaxed);
     atomic_fetch_add_explicit(&st_blocks, 1, memory_order_relaxed);
 }

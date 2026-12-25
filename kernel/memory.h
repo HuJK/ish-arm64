@@ -116,9 +116,10 @@ struct data {
     struct fd *fd;
     size_t file_offset;
     const char *name;
-    // Memory that somebody else keeps (fs/video.c) is given back with this, not with munmap().
+    // Memory that somebody else keeps (a device's mmap) is given back with this, not with munmap().
     void (*release)(void *owner);
     void *owner;
+    struct list files;          // all mappings of files (mem_mapped_file)
     // Guest module id + 1 for the ARM64 JIT (asbestos/guest-arm64/jit.c), 0
     // until looked up. Not under ISH_JIT: app code sees this struct too.
     int jit_mod;
@@ -174,6 +175,11 @@ page_t pt_find_hole_for_reservation(struct mem *mem, pages_t size);
 // ownership of memory. It will be freed with:
 // munmap(memory, pages * PAGE_SIZE)
 int pt_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t offset, unsigned flags);
+// Says that what is mapped at `page` is the file of `fd`, from `offset` on. For each mapping of a file, after the fd's mmap.
+void mem_mapped_file(struct mem *mem, page_t page, struct fd *fd, size_t offset);
+// A file can go from under a mapping: cut by somebody, or with the disk it is on. The host then ends the process that touches
+// the mapping, which is the app with all its containers. Once this was called, the guest finds zeros there instead.
+void mem_survive_lost_files(void);
 // Map empty space into fake memory
 int pt_map_nothing(struct mem *mem, page_t page, pages_t pages, unsigned flags);
 // Unmap fake memory, return -1 if any part of the range isn't mapped and 0 otherwise
@@ -209,6 +215,8 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
 // Must call with mem read-locked.
 void *mem_ptr(struct mem *mem, addr_t addr, int type);
 int mem_segv_reason(struct mem *mem, addr_t addr);
+// Whether the page is mapped without any permission.
+bool mem_no_access(struct mem *mem, addr_t addr);
 
 // W^X code-page protection (see P_CODE). Both must be called with the mem
 // read-locked (JIT context). mmu_mark_code_page marks the page as containing

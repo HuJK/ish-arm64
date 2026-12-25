@@ -3,9 +3,9 @@
  *
  * These gadgets handle branches, calls, and returns for ARM64 guest code.
  *
- * Block chaining works by storing a fake_ip (guest PC with bit 63 set) in the
+ * Block chaining works by storing a fake_ip (guest PC with bit FAKE_IP_BIT set) in the
  * code stream. When a block is chained, this value is replaced with a pointer
- * to the target block's code. The fiber_ret_chain routine checks bit 63 to
+ * to the target block's code. The fiber_ret_chain routine checks bit FAKE_IP_BIT to
  * determine whether to continue executing gadgets or return to the main loop.
  */
 
@@ -25,8 +25,8 @@
  * Avoids the overhead of branching to fiber_ret_chain and its redundant tbnz check.
  *
  * \reg must contain either:
- *   - A chained block->code pointer (bit 63 clear)
- *   - A fake_ip (bit 63 set) — handled by branching to unchained label
+ *   - A chained block->code pointer (bit FAKE_IP_BIT clear)
+ *   - A fake_ip (bit FAKE_IP_BIT set) — handled by branching to unchained label
  *
  * Uses labels: \@ generates unique labels via local label suffix.
  * CPU_pc is set from block->addr (not truncated pointer).
@@ -36,7 +36,7 @@
     // Block chaining disabled — always go through main loop
     b \unchained_label
 #else
-    tbnz \reg, #63, \unchained_label
+    tbnz \reg, #FAKE_IP_BIT, \unchained_label
     // Chained fast path — poke check + periodic timer
     ldr x11, [\reg, #(-FIBER_BLOCK_code + FIBER_BLOCK_addr)]
     str x11, [_cpu, #CPU_pc]
@@ -64,7 +64,7 @@
  * Unconditional branch (B)
  * Code stream: [gadget addr][fake_target (64-bit)]
  *
- * The target is stored as (guest_pc | (1<<63)) initially.
+ * The target is stored as (guest_pc | FAKE_IP) initially.
  * When chained, it becomes a pointer to the target block's code.
  */
 .gadget branch
@@ -122,7 +122,7 @@
     ldr x10, [x9, x8, lsl #3]
 
     // Mask to 48-bit guest address space. Guest register may hold a
-    // fake_ip tag (bit 63 set) if the value came from our own
+    // fake_ip tag (bit FAKE_IP_BIT set) if the value came from our own
     // demand-mapped slot or was touched by branch-chaining code —
     // neither should land in cpu->pc uncleaned.
     and x10, x10, #0xffffffffffff
@@ -197,7 +197,7 @@
     add x9, _cpu, #CPU_x0
     ldr x10, [x9, x8, lsl #3]   // x10 = return address (guest PC)
     // Mask to 48-bit: guest x30 may carry a fake_ip tag if a prior
-    // branch left the register dirty; leaking bit 63 into cpu->pc would
+    // branch left the register dirty; leaking bit FAKE_IP_BIT into cpu->pc would
     // trap the main loop in fiber_lookup on unmapped addresses.
     and x10, x10, #0xffffffffffff
     str x10, [_cpu, #CPU_pc]
@@ -214,8 +214,8 @@
     b.ne ret_no_cache
     // Cache hit — load return continuation
     ldr _pc, [x14, #16]          // x14[2] = return_cont (block->code or fake_ip)
-    // Check if return_cont is chained (bit 63 clear = valid block->code)
-    tbnz _pc, #63, ret_unchained
+    // Check if return_cont is chained (bit FAKE_IP_BIT clear = valid block->code)
+    tbnz _pc, #FAKE_IP_BIT, ret_unchained
     // Chained cache hit — continue immediately (no poke check, matches x86)
     // Poke will be caught at the next branch via inline_chain
     sub x8, _pc, #FIBER_BLOCK_code

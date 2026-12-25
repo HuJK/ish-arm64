@@ -27,6 +27,10 @@ struct fakefs_db {
         sqlite3_stmt *orphan_clear;
     } stmt;
     sqlite3_mutex *lock;
+    // See fs/fake-links.h.
+    bool no_hardlinks;
+    bool moved;                 // the folder was copied since the last mount
+    struct fake_links *links;   // NULL: the host's own hard links are used
 };
 
 int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd);

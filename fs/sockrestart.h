@@ -14,7 +14,6 @@
 // waits for it, and the threads waiting on it begin their wait again.
 // Connections are left alone: the guest sees them break as on Linux.
 //
-// The same rule as the app's native libraries (Indium's Packages/NativeGate).
 // Upstream iSH saved the names of listening sockets on suspend and rebound
 // them on resume; this records them as they are made, because the app may run
 // on in the background for a while and be suspended later, or not at all.

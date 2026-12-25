@@ -1,4 +1,5 @@
 #include "../../gadgets-generic.h"
+#include "asbestos/fake_ip.h"
 #include "cpu-offsets.h"
 
 // === DEBUG ISOLATION SWITCHES ===

@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "asbestos/gen.h"
+#include "asbestos/fake_ip.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 #endif
@@ -1051,8 +1052,8 @@ int gen_step(struct gen_state *state, struct tlb *tlb) {
                 extern void gadget_decref(void);
                 gen(state, (unsigned long) gadget_decref);
                 gen(state, obj);
-                gen(state, (unsigned long)(skip | (1ULL << 63)));
-                gen(state, (unsigned long)(dealloc | (1ULL << 63)));
+                gen(state, (unsigned long)(skip | FAKE_IP));
+                gen(state, (unsigned long)(dealloc | FAKE_IP));
                 state->ip = p6;                       // consumed ldr+tbnz+sub+str+cbnz
                 return 1;
             }
@@ -1389,8 +1390,8 @@ static int try_fuse_subs_bcond(struct gen_state *state, uint32_t sf, uint32_t rd
 
     int64_t offset = arm64_branch_imm19(next_insn);
     addr_t target = (state->ip - 4) + offset;
-    unsigned long fake_target = (unsigned long)target | (1UL << 63);
-    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+    unsigned long fake_target = (unsigned long)target | FAKE_IP;
+    unsigned long fake_fallthrough = (unsigned long)state->ip | FAKE_IP;
 
     if (rd == 31) {
         // CMP: no result register, only flags
@@ -1429,8 +1430,8 @@ static int try_fuse_subs_reg_bcond(struct gen_state *state, uint32_t rd, uint32_
 
     int64_t offset = arm64_branch_imm19(next_insn);
     addr_t target = (state->ip - 4) + offset;
-    unsigned long fake_target = (unsigned long)target | (1UL << 63);
-    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+    unsigned long fake_target = (unsigned long)target | FAKE_IP;
+    unsigned long fake_fallthrough = (unsigned long)state->ip | FAKE_IP;
 
     if (rd == 31) {
         // CMP reg: no result, only flags
@@ -1665,8 +1666,8 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
                                 int64_t br_off = arm64_branch_imm19(br_insn);
                                 addr_t target = br_ip + br_off;
                                 addr_t ft_addr = state->ip + 8;
-                                unsigned long fake_target      = (unsigned long)target | (1UL << 63);
-                                unsigned long fake_fallthrough = (unsigned long)ft_addr | (1UL << 63);
+                                unsigned long fake_target      = (unsigned long)target | FAKE_IP;
+                                unsigned long fake_fallthrough = (unsigned long)ft_addr | FAKE_IP;
                                 state->ip += 8;  // consume CMP + B.cond
                                 gen(state, (unsigned long) g);
                                 gen(state, (uint64_t)rd | ((uint64_t)rn << 5) | ((uint64_t)cmp_imm << 10));
@@ -1886,12 +1887,12 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         int64_t offset = arm64_branch_imm26(insn);
         addr_t target = state->orig_ip + offset;
         // Use fake_ip (with bit 63 set) so fiber_ret_chain can detect unchained blocks
-        unsigned long fake_target = (unsigned long)target | (1UL << 63);
+        unsigned long fake_target = (unsigned long)target | FAKE_IP;
 
         if (is_bl) {
             // BL: save return address to X30
             // Code stream: [gadget][block_self_ptr][return_addr][fake_return_cont][fake_target]
-            unsigned long fake_return = (unsigned long)state->ip | (1UL << 63);
+            unsigned long fake_return = (unsigned long)state->ip | FAKE_IP;
             gen(state, (unsigned long) gadget_branch_link);
             gen(state, 0);                  // block self-pointer (patched by gen_end)
             gen(state, state->ip);          // return address (next instruction)
@@ -1924,8 +1925,8 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         uint32_t cond = insn & 0xf;
         int64_t offset = arm64_branch_imm19(insn);
         addr_t target = state->orig_ip + offset;
-        unsigned long fake_target = (unsigned long)target | (1UL << 63);
-        unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+        unsigned long fake_target = (unsigned long)target | FAKE_IP;
+        unsigned long fake_fallthrough = (unsigned long)state->ip | FAKE_IP;
 
         // Per-condition gadgets eliminate indirect branch through jump table
         static void *bcond_gadgets[16] = {
@@ -1977,8 +1978,8 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         int64_t offset = arm64_branch_imm19(insn);
         addr_t target = state->orig_ip + offset;
         // Use fake_ip for both target and fallthrough
-        unsigned long fake_target = (unsigned long)target | (1UL << 63);
-        unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+        unsigned long fake_target = (unsigned long)target | FAKE_IP;
+        unsigned long fake_fallthrough = (unsigned long)state->ip | FAKE_IP;
 
         if (rt != 31) {
             // Fast path: specialized gadgets skip XZR check and sf check
@@ -2016,8 +2017,8 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         int64_t offset = imm14 * 4;
         addr_t target = state->orig_ip + offset;
 
-        unsigned long fake_target = (unsigned long)target | (1UL << 63);
-        unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+        unsigned long fake_target = (unsigned long)target | FAKE_IP;
+        unsigned long fake_fallthrough = (unsigned long)state->ip | FAKE_IP;
 
         if (is_tbnz) {
             gen(state, (unsigned long) gadget_tbnz);
@@ -2051,7 +2052,7 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
                 gen(state, (unsigned long) gadget_branch_link_reg);
                 gen(state, 0);                                        // block self-pointer (gen_end)
                 gen(state, state->ip);                                // return address
-                gen(state, (unsigned long) state->ip | (1UL << 63));  // return continuation (chained)
+                gen(state, (unsigned long) state->ip | FAKE_IP);  // return continuation (chained)
                 gen(state, rn);
                 state->block_patch_ip = state->size - 4;
                 state->jump_ip[0] = state->size - 2;

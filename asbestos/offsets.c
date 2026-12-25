@@ -118,8 +118,10 @@ void cpu() {
     MACRO(MEM_READ);
     MACRO(MEM_WRITE);
 
+#ifndef ENGINE_DYNARMIC   // no gadget blocks
     OFFSET(FIBER_BLOCK, fiber_block, addr);
     OFFSET(FIBER_BLOCK, fiber_block, code);
+#endif
 
     OFFSET(TLB, tlb, entries);
     OFFSET(TLB, tlb, mmu);

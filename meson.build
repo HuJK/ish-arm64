@@ -1,6 +1,7 @@
 project('ish', 'c',
     default_options: ['default_library=static', 'c_std=gnu11', 'warning_level=2'])
 cc = meson.get_compiler('c')
+fs = import('fs')
 
 if cc.get_id() == 'clang'
     add_project_arguments('-Wimplicit-fallthrough', '-Wtautological-constant-in-range-compare', language: 'c')
@@ -33,8 +34,8 @@ endif
 # without it the build is the plain gadget engine.
 ish_jit = get_option('jit')
 if ish_jit
-    if guest_arch != 'arm64' or host_machine.system() != 'darwin' or host_machine.cpu_family() != 'aarch64'
-        error('-Djit=true needs guest_arch=arm64 on an Apple arm64 host')
+    if guest_arch != 'arm64' or host_machine.cpu_family() != 'aarch64'
+        error('-Djit=true needs guest_arch=arm64 on an arm64 host (x64 has -Dengine=dynarmic)')
     endif
     add_project_arguments('-DISH_JIT=1', language: 'c')
     if not get_option('jit_emit')
@@ -53,12 +54,29 @@ add_project_arguments('-Wno-switch', language: 'c')
 
 includes = [include_directories('.')]
 
+# platform/<name>.c: Android's kernel is Linux.
+platform_name = host_machine.system() == 'android' ? 'linux' : host_machine.system()
+
+if host_machine.system() == 'windows'
+    # platform/nt gives every source here the names of a Linux libc: see its abi.h.
+    nt = meson.current_source_dir() / 'platform/nt'
+    add_project_arguments('-include', nt / 'posix.h', '-I' + nt / 'include', '-I' + meson.current_source_dir(),
+        '-mno-ms-bitfields', language: 'c')
+endif
+
 threads = dependency('threads')
 librt = cc.find_library('rt', required: false)
 libm = cc.find_library('m', required: false)
 libdl = cc.find_library('dl', required: false)
 sqlite3 = cc.find_library('sqlite3')
 dependencies = [librt, libm, libdl, threads, sqlite3]
+if host_machine.system() == 'windows'
+    nt_host = library('nt_host', ['platform/nt/thread.c', 'platform/nt/memory.c', 'platform/nt/file.c', 'platform/nt/stream.c',
+        'platform/nt/poll.c', 'platform/nt/socket.c', 'platform/nt/system.c'],
+        include_directories: includes, c_args: '-DPLATFORM_NT_IMPLEMENTATION')
+    dependencies += declare_dependency(link_with: nt_host,
+        link_args: ['-lntdll', '-lws2_32', '-liphlpapi', '-lbcrypt', '-lpsapi', '-lonecore'])
+endif
 
 # vdso is arch-specific
 if guest_arch == 'x86'
@@ -110,6 +128,11 @@ if guest_arch == 'x86'
         gadgets+'/misc.S',
         offsets,
     ]
+elif get_option('engine') == 'dynarmic'
+    if guest_arch != 'arm64'
+        error('-Dengine=dynarmic runs ARM64 guests only')
+    endif
+    emu_src += ['dynarmic/engine.c', 'dynarmic/dyn.cpp', offsets]
 elif guest_arch == 'arm64'
     emu_src += [
         'asbestos/asbestos.c',
@@ -135,7 +158,26 @@ elif guest_arch == 'arm64'
     endif
 endif
 
-libish_emu = library('ish_emu', emu_src, include_directories: includes)
+if get_option('engine') == 'dynarmic'
+    add_languages('cpp', native: false)
+    # GPLv3 and 0BSD (dynarmic) with BSL, MIT and BSD parts: deps/dynarmic/externals
+    dynarmic_src = meson.current_source_dir() / 'deps/dynarmic'
+    dynarmic_out = get_option('dynarmic_build')
+    if not fs.is_dir(dynarmic_out)
+        error('-Dengine=dynarmic needs -Ddynarmic_build=<the folder deps/build-dynarmic.sh built in>')
+    endif
+    dynarmic = declare_dependency(
+        compile_args: ['-I' + dynarmic_src / 'src', '-I' + dynarmic_src / 'externals/mcl/include'],
+        link_args: ['-Wl,--start-group',
+            dynarmic_out / 'src/dynarmic/libdynarmic.a', dynarmic_out / 'externals/mcl/src/libmcl.a',
+            dynarmic_out / 'externals/fmt/libfmt.a', dynarmic_out / 'externals/zydis/libZydis.a',
+            dynarmic_out / 'externals/zydis/zycore/libZycore.a', '-Wl,--end-group', '-lstdc++'])
+    dependencies += dynarmic
+    libish_emu = library('ish_emu', emu_src, include_directories: includes, dependencies: dynarmic,
+        override_options: ['cpp_std=c++20'], c_args: ['-mcx16'], cpp_args: ['-mcx16'])
+else
+    libish_emu = library('ish_emu', emu_src, include_directories: includes)
+endif
 
 # Per-offload verification handlers (dev only, ARM64). Default off: the test
 # files do NOT compile at all. Each offload type has its own switch + files, so
@@ -1693,7 +1735,7 @@ libfakefs = library('fakefs',
 subdir('deps')
 
 if get_option('kernel') == 'ish'
-    if get_option('engine') != 'asbestos'
+    if get_option('engine') == 'unicorn'
         error('Only asbestos is supported with ish kernel')
     endif
 
@@ -1749,8 +1791,8 @@ if get_option('kernel') == 'ish'
         'fs/path.c',
         'fs/real.c',
         'fs/fake.c',
-        'fs/erofs.c',
-        'fs/layerfs.c',
+        'fs/fake-links.c',
+        'fs/fifo.c',
         'fs/netfs.c',
 
         'fs/proc.c',
@@ -1767,7 +1809,6 @@ if get_option('kernel') == 'ish'
         'fs/netlink.c',
         'fs/xnet.c',
         'fs/vsock.c',
-        'fs/video.c',
         'fs/pipe.c',
         'fs/sockrestart.c',
         'fs/lock.c',
@@ -1791,7 +1832,7 @@ if get_option('kernel') == 'ish'
         'util/signpost.c',
 
         'platform/posix.c',
-        'platform/' + host_machine.system() + '.c',
+        'platform/' + platform_name + '.c',
     ]
 
     libish = library('ish', src,
@@ -1808,7 +1849,7 @@ if get_option('kernel') == 'ish'
         dependencies: dependencies,
         include_directories: includes)
 
-    if not meson.is_cross_build()
+    if not meson.is_cross_build() or host_machine.system() in ['android', 'linux', 'windows']
         # AOT images are not part of ish: the CLI links them in only when
         # given (-Dcli_aot=aot_<name>.S from tools/jit_aot/gen.py).
         cli_aot = get_option('cli_aot')

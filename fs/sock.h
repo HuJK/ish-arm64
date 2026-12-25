@@ -346,6 +346,11 @@ extern const char *sock_tmp_prefix;
 // default) allows everything. current is the calling task; host_fd is the
 // socket, the listener's for ACCEPT; mark is what the guest set with SO_MARK
 // (0 without): the embedding app may tell a program's jobs apart by it.
+//
+// CONNECT and SEND may change the address and the port in addr, and it goes
+// there instead. The guest does not notice: what comes from there has the
+// address it gave, and so does getpeername(). (Linux has the same for the
+// programs of a cgroup: connect4, sendmsg4, recvmsg4, getpeername4.)
 enum sock_policy_op {
     SOCK_POLICY_CONNECT,
     SOCK_POLICY_BIND,
@@ -353,18 +358,7 @@ enum sock_policy_op {
     SOCK_POLICY_ACCEPT,
     SOCK_POLICY_RECEIVE,
 };
-extern int (*sock_policy_hook)(enum sock_policy_op op, int type, const struct sockaddr *addr, socklen_t len, int host_fd, uint32_t mark);
-
-// The embedding app's own name server, on loopback (ports in host order, for
-// UDP and TCP over IPv4 and IPv6). While set, whatever a guest sends or
-// connects to port 53 of any address but loopback goes there instead, after
-// the policy saw the address the guest gave. The guest does not notice:
-// answers come from, and getpeername() is, the address it asked. All 0 (the
-// default) turns it off.
-struct sock_dns_relay {
-    uint16_t udp4, udp6, tcp4, tcp6;
-};
-void sock_set_dns_relay(struct sock_dns_relay relay);
+extern int (*sock_policy_hook)(enum sock_policy_op op, int type, struct sockaddr *addr, socklen_t len, int host_fd, uint32_t mark);
 
 struct tcp_info_ {
     uint8_t state;

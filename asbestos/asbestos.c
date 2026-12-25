@@ -382,6 +382,11 @@ static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *bloc
 static void fiber_free_jetsam(struct asbestos *asbestos);
 static void fiber_resize_hash(struct asbestos *asbestos, size_t new_size);
 
+#ifdef ISH_JIT
+static struct list all_asbestos = LIST_INITIALIZER(all_asbestos);
+static lock_t all_asbestos_lock = LOCK_INITIALIZER;
+#endif
+
 struct asbestos *asbestos_new(struct mmu *mmu) {
     struct asbestos *asbestos = calloc(1, sizeof(struct asbestos));
     asbestos->mmu = mmu;
@@ -392,10 +397,58 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
     wrlock_init(&asbestos->jetsam_lock);
     atomic_init(&asbestos->jit_active_threads, 0);
     atomic_init(&asbestos->jetsam_gen, 0);
+#ifdef ISH_JIT
+    lock(&all_asbestos_lock);
+    list_add(&all_asbestos, &asbestos->all);
+    unlock(&all_asbestos_lock);
+#endif
     return asbestos;
 }
 
+#ifdef ISH_JIT
+void asbestos_drop_native(int half) {
+    // Only tries: whoever has one of these locks may be waiting for something of this thread's.
+    if (trylock(&all_asbestos_lock) != 0)
+        return;
+    struct asbestos *asbestos;
+    list_for_each_entry(&all_asbestos, asbestos, all) {
+        if (trylock(&asbestos->lock) != 0)
+            continue;
+        bool dropped = false;
+        for (size_t i = 0; i < asbestos->hash_size; i++) {
+            struct fiber_block *block, *tmp;
+            if (list_null(&asbestos->hash[i]))
+                continue;
+            list_for_each_entry_safe(&asbestos->hash[i], block, tmp, chain) {
+                if (block->jit_half != half)
+                    continue;
+                fiber_block_disconnect(asbestos, block);
+                block->is_jetsam = true;
+                list_add(&asbestos->jetsam, &block->jetsam);
+                dropped = true;
+            }
+        }
+        if (dropped)
+            asbestos->invalidate_gen++;
+        bool frees = !list_empty(&asbestos->jetsam);
+        unlock(&asbestos->lock);
+        if (frees && write_wrtrylock(&asbestos->jetsam_lock)) {
+            lock(&asbestos->lock);
+            fiber_free_jetsam(asbestos);
+            unlock(&asbestos->lock);
+            write_wrunlock(&asbestos->jetsam_lock);
+        }
+    }
+    unlock(&all_asbestos_lock);
+}
+#endif
+
 void asbestos_free(struct asbestos *asbestos) {
+#ifdef ISH_JIT
+    lock(&all_asbestos_lock);
+    list_remove(&asbestos->all);
+    unlock(&all_asbestos_lock);
+#endif
     for (size_t i = 0; i < asbestos->hash_size; i++) {
         struct fiber_block *block, *tmp;
         if (list_null(&asbestos->hash[i]))
@@ -805,6 +858,11 @@ static inline size_t fiber_cache_hash(addr_t ip) {
     return (ip ^ (ip >> 12)) & (FIBER_CACHE_SIZE - 1);
 }
 
+static inline bool mmu_writer_waits(struct mmu *mmu) {
+    struct mem *mem = container_of(mmu, struct mem, mmu);
+    return atomic_load_explicit(&mem->lock.writers, memory_order_relaxed) != 0;
+}
+
 static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     struct asbestos *asbestos = cpu->mmu->asbestos;
 
@@ -1165,6 +1223,14 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 }
             }
         }
+        // Blocks that are chained count, too, and come here at each multiple of 1024 (control.S), to be let go on: a loop of
+        // them only is never seen at one below. It must let go of the memory's lock at last when somebody waits to change the
+        // memory, or an mmap() or a fork() next to a thread that spins would never end.
+        if (interrupt == INT_NONE && (frame->cpu.cycle & ((1 << 10) - 1)) == 0 &&
+                ((frame->cpu.cycle & ((1 << 16) - 1)) == 0 || mmu_writer_waits(tlb->mmu))) {
+            interrupt = INT_TIMER;
+            frame->cpu.cycle++;     // or it would be one for each block from here on
+        }
         if (interrupt == INT_NONE && (++frame->cpu.cycle & ((1 << 10) - 1)) == 0) {
             interrupt = INT_TIMER;
             {
@@ -1319,6 +1385,9 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         unlock(&asbestos->lock);
     }
 
+#ifdef ISH_JIT
+    jit_drain();
+#endif
     return interrupt;
 }
 

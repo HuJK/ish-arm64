@@ -75,6 +75,8 @@ void jit_block_init(struct fiber_block *block);
 // into its translation, made while the owner was the successor, always finds
 // the owner there.
 void jit_block_free(struct fiber_block *block);
+// Drops blocks whose code is in the way of new code, if there are any. Between two runs of guest code, no locks held.
+void jit_drain(void);
 struct asbestos;
 // The address space is going away: release its module contexts.
 void jit_asbestos_free(struct asbestos *asbestos);

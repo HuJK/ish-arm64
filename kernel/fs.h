@@ -138,11 +138,16 @@ bool mount_param_flag(const char *info, const char *flag);
 #define FIONCLEX_ 0x5450
 #define FIOCLEX_ 0x5451
 
+// For fs_ops.flags: a container (task->container) may mount it, too. As in Linux, where most are only for who runs the system.
+#define FS_USERNS_MOUNT_ (1 << 3)
+
 // All operations are optional unless otherwise specified
 struct fs_ops {
     const char *name;
     int magic;
+    int flags;
 
+    // Without mounts_lock when a guest mounts it: it may take its time.
     int (*mount)(struct mount *mount);
     int (*umount)(struct mount *mount);
     int (*statfs)(struct mount *mount, struct statfsbuf *stat);
@@ -181,11 +186,6 @@ struct fs_ops {
 };
 
 struct mount *find_mount_and_trim_path(char *path);
-
-// The one type a host's container may mount itself, "indium": `source` names something the host gave it, never a path of the
-// host's. Set by the embedding app before anything runs; `point` is normalized, and a folder. It mounts, and sets
-// `container` and `shown`.
-extern int (*mount_handle_hook)(const char *source, const char *point, int flags);
 
 // adhoc fs
 struct fd *adhoc_fd_create(const struct fd_ops *ops);

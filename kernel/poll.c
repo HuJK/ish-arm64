@@ -101,6 +101,10 @@ static dword_t select_common(fd_t nfds, addr_t readfds_addr, addr_t writefds_add
     poll_destroy(poll);
     if (err < 0)
         return err;
+    // One that can be read and written counts twice.
+    err = 0;
+    for (fd_t i = 0; i < nfds; i++)
+        err += !!bit_test(i, readfds) + !!bit_test(i, writefds) + !!bit_test(i, exceptfds);
 
     if (readfds_addr && user_write(readfds_addr, readfds, fdset_size))
         return _EFAULT;
@@ -242,12 +246,16 @@ dword_t sys_pselect(fd_t nfds, addr_t readfds_addr, addr_t writefds_addr, addr_t
         uint64_t mask_addr;
         uint64_t mask_size;
     } sigmask64;
-    if (user_get(sigmask_addr, sigmask64))
+    if (sigmask_addr == 0)     // musl's select()
+        sigmask64.mask_addr = sigmask64.mask_size = 0;
+    else if (user_get(sigmask_addr, sigmask64))
         return _EFAULT;
     sigmask.mask_addr = (addr_t) sigmask64.mask_addr;
     sigmask.mask_size = (dword_t) sigmask64.mask_size;
 #else
-    if (user_get(sigmask_addr, sigmask))
+    if (sigmask_addr == 0)
+        sigmask.mask_addr = sigmask.mask_size = 0;
+    else if (user_get(sigmask_addr, sigmask))
         return _EFAULT;
 #endif
     sigset_t_ mask;
@@ -267,7 +275,7 @@ dword_t sys_ppoll(addr_t fds, dword_t nfds, addr_t timeout_addr, addr_t sigmask_
         struct timespec_ timeout_timespec;
         if (user_get(timeout_addr, timeout_timespec))
             return _EFAULT;
-        timeout = timeout_timespec.sec * 1000 + timeout_timespec.nsec / 1000000;
+        timeout = timeout_timespec.sec * 1000 + (timeout_timespec.nsec + 999999) / 1000000;  // never early
     }
 
     sigset_t_ mask;

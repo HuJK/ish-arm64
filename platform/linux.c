@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,22 +11,29 @@
 #include "platform/platform.h"
 #include "debug.h"
 
-static void read_proc_line(const char *file, const char *name, char *buf) {
+// False when the file cannot be read: an Android app may not open /proc/stat.
+static bool read_proc_line(const char *file, const char *name, char *buf) {
     FILE *f = fopen(file, "r");
-    if (f == NULL) ERRNO_DIE(file);
+    if (f == NULL) {
+#if defined(__ANDROID__)
+        return false;
+#endif
+        ERRNO_DIE(file);
+    }
     do {
         fgets(buf, 1234, f);
         if (feof(f))
             die("could not find proc line %s", name);
     } while (!(strncmp(name, buf, strlen(name)) == 0 && buf[strlen(name)] == ' '));
     fclose(f);
+    return true;
 }
 
 struct cpu_usage get_cpu_usage() {
     struct cpu_usage usage = {};
     char buf[1234];
-    read_proc_line("/proc/stat", "cpu", buf);
-    sscanf(buf, "cpu %"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64"\n", &usage.user_ticks, &usage.system_ticks, &usage.idle_ticks, &usage.nice_ticks);
+    if (read_proc_line("/proc/stat", "cpu", buf))
+        sscanf(buf, "cpu %"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64"\n", &usage.user_ticks, &usage.system_ticks, &usage.idle_ticks, &usage.nice_ticks);
     return usage;
 }
 
@@ -92,7 +101,8 @@ int platform_fd_get_path(int fd, char *buf, size_t size) {
 int platform_jit_alloc(size_t len, void **rw, void **rx) {
     size_t page = platform_page_size();
     len = (len + page - 1) & ~(page - 1);
-    int fd = memfd_create("ish-jit", MFD_CLOEXEC);
+    // Android has the function from API 30 only, the system call before that.
+    int fd = syscall(SYS_memfd_create, "ish-jit", MFD_CLOEXEC);
     if (fd < 0)
         return -1;
     void *w = MAP_FAILED, *x = MAP_FAILED;
@@ -115,4 +125,28 @@ int platform_jit_alloc(size_t len, void **rw, void **rx) {
 
 void platform_jit_flush(void *rx, size_t len) {
     __builtin___clear_cache((char *) rx, (char *) rx + len);
+}
+
+void platform_name_servers(char *buf, size_t size) {
+    size_t used = 0;
+    buf[0] = '\0';
+#if !defined(__ANDROID__)
+    // systemd-resolved's own address is on the host's loopback, which is not
+    // the guest's; the servers it asks are in the other file.
+    static const char *const files[] = {"/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"};
+    for (int i = 0; i < 2 && used == 0; i++) {
+        FILE *f = fopen(files[i], "re");
+        char line[256], address[64];
+        while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+            if (sscanf(line, "nameserver %63s", address) == 1 && strchr(address, '%') == NULL && used + strlen(address) + 13 < size)
+                used += snprintf(buf + used, size - used, "nameserver %s\n", address);
+        }
+        if (f != NULL)
+            fclose(f);
+    }
+#endif
+}
+
+bool platform_punch_hole(int fd, off_t at, off_t size) {
+    return fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, at, size) == 0;
 }

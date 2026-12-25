@@ -74,6 +74,7 @@ struct sigaction_ {
 #define TRAP_TRACE_ 2
 #define SEGV_MAPERR_ 1
 #define SEGV_ACCERR_ 2
+#define BUS_ADRALN_ 1
 
 union sigval_ {
     int_t sv_int;
@@ -148,6 +149,10 @@ void deliver_signal(struct task *task, int sig, struct siginfo_ info);
 bool try_self_signal(int sig);
 // send a signal to all processes in a group, could return ESRCH
 int send_group_signal(dword_t pgid, int sig, struct siginfo_ info);
+// The same with pids_lock, as is the one for a process.
+struct tgroup;
+int send_group_signal_locked(dword_t pgid, int sig, struct siginfo_ info);
+void send_process_signal(struct tgroup *tgroup, int sig, struct siginfo_ info);
 // check for and deliver pending signals on current
 // must be called without pids_lock, current->group->lock, or current->sighand->lock
 void receive_signals(void);
@@ -181,7 +186,7 @@ int user_put_sigset(addr_t addr, dword_t size, sigset_t_ set);
 
 static inline sigset_t_ sig_mask(int sig) {
     assert(sig >= 1 && sig < NUM_SIGS);
-    return 1l << (sig - 1);
+    return (sigset_t_) 1 << (sig - 1);
 }
 
 static inline bool sigset_has(sigset_t_ set, int sig) {

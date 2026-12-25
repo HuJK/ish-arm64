@@ -214,7 +214,7 @@ dword_t sys_mknod(addr_t path_addr, mode_t_ mode, dev_t_ dev) {
 }
 
 static ssize_t sys_read_buf(fd_t fd_no, void *buf, size_t size) {
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
     if (S_ISDIR(fd->type))
@@ -332,7 +332,7 @@ static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size) {
         }
     }
 
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
 
@@ -490,7 +490,7 @@ error:
 }
 
 dword_t sys__llseek(fd_t f, dword_t off_high, dword_t off_low, addr_t res_addr, dword_t whence) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -509,7 +509,7 @@ dword_t sys__llseek(fd_t f, dword_t off_high, dword_t off_low, addr_t res_addr, 
 }
 
 dword_t sys_lseek(fd_t f, dword_t off, dword_t whence) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -525,7 +525,7 @@ dword_t sys_lseek(fd_t f, dword_t off, dword_t whence) {
 // 64-bit lseek for ARM64
 // Returns the new file position directly (not via pointer like _llseek)
 qword_t sys_lseek64(fd_t f, sqword_t off, dword_t whence) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     if (!fd->ops->lseek)
@@ -540,7 +540,7 @@ qword_t sys_lseek64(fd_t f, sqword_t off, dword_t whence) {
 
 dword_t sys_pread(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     STRACE("pread(%d, 0x%x, %d, %d)", f, buf_addr, size, off);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     char *buf = malloc(size+1);
@@ -577,7 +577,7 @@ out:
 
 dword_t sys_pwrite(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     STRACE("pwrite(%d, 0x%x, %d, %d)", f, buf_addr, size, off);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     char *buf = malloc(size+1);
@@ -614,7 +614,7 @@ dword_t sys_preadv(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
                    dword_t pos_l, dword_t pos_h) {
     off_t_ off = ((qword_t)pos_h << 32) | pos_l;
     STRACE("preadv(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
     struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
@@ -667,7 +667,7 @@ dword_t sys_pwritev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
                     dword_t pos_l, dword_t pos_h) {
     off_t_ off = ((qword_t)pos_h << 32) | pos_l;
     STRACE("pwritev(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
-    struct fd *fd = f_get(fd_no);
+    FD_HELD fd = f_get_retained(fd_no);
     if (fd == NULL)
         return _EBADF;
     struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
@@ -732,7 +732,7 @@ dword_t sys_preadv2(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
     if (flags & RWF_NOWAIT_) {
         // Don't block: if no data is ready right now, fail with EAGAIN the
         // way Linux does for a NOWAIT read that would sleep.
-        struct fd *fd = f_get(fd_no);
+        FD_HELD fd = f_get_retained(fd_no);
         if (fd == NULL)
             return _EBADF;
         if (fd->ops->poll && !(fd->ops->poll(fd) & POLL_READ))
@@ -764,7 +764,7 @@ static int fd_ioctl(struct fd *fd, dword_t cmd, addr_t arg) {
     if (size < 0)
         return _ENOTTY;
     if (size == 0)
-        return fd->ops->ioctl(fd, cmd, (void *) (long) arg);
+        return fd->ops->ioctl(fd, cmd, (void *) (uintptr_t) arg);
 
     // praying that this won't break
     char buf[size];
@@ -792,7 +792,7 @@ static int set_nonblock(struct fd *fd, addr_t nb_addr) {
 
 dword_t sys_ioctl(fd_t f, dword_t cmd, addr_t arg) {
     STRACE("ioctl(%d, 0x%x, 0x%llx)", f, cmd, (unsigned long long)arg);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
 
@@ -868,7 +868,7 @@ dword_t sys_chdir(addr_t path_addr) {
 
 dword_t sys_fchdir(fd_t f) {
     STRACE("fchdir(%d)", f);
-    struct fd *dir = f_get(f);
+    FD_HELD dir = f_get_retained(f);
     if (dir == NULL)
         return _EBADF;
     dir->refcount++;
@@ -1041,7 +1041,7 @@ dword_t sys_statfs_arm64(addr_t path_addr, addr_t buf_addr) {
 
 dword_t sys_fstatfs_arm64(fd_t f, addr_t buf_addr) {
     STRACE("fstatfs(%d, %#llx)", f, (unsigned long long)buf_addr);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     return statfs_arm64_mount(fd->mount, buf_addr);
@@ -1049,7 +1049,7 @@ dword_t sys_fstatfs_arm64(fd_t f, addr_t buf_addr) {
 #endif
 
 dword_t sys_flock(fd_t f, dword_t operation) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     // TODO: POSIX doesn't allow flock to fail in this way. The check is here
@@ -1133,7 +1133,7 @@ static int generic_fsetattr(struct fd *fd, struct attr attr) {
 
 dword_t sys_fchmod(fd_t f, dword_t mode) {
     STRACE("fchmod(%d, %o)", f, mode);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     mode &= ~S_IFMT;
@@ -1158,7 +1158,7 @@ dword_t sys_chmod(addr_t path_addr, dword_t mode) {
 
 dword_t sys_fchown32(fd_t f, uid_t_ owner, uid_t_ group) {
     STRACE("fchown(%d, %d, %d)", f, owner, group);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     // realfs can't change ownership on host, silently succeed
@@ -1224,14 +1224,14 @@ dword_t sys_truncate64(addr_t path_addr, off_t_ size) {
 
 dword_t sys_ftruncate64(fd_t f, off_t_ size) {
     STRACE("ftruncate64(%d, %lld [0x%llx])", f, (long long)size, (unsigned long long)size);
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     return generic_fsetattr(fd, make_attr(size, size));
 }
 
 dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), off_t_ offset, off_t_ len) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     struct statbuf statbuf;
@@ -1254,7 +1254,7 @@ dword_t sys_truncate64(addr_t path_addr, dword_t size_low, dword_t size_high) {
 
 dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
     off_t_ size = ((qword_t) size_high << 32) | size_low;
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     return generic_fsetattr(fd, make_attr(size, size));
@@ -1263,7 +1263,7 @@ dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
 dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), dword_t offset_low, dword_t offset_high, dword_t len_low, dword_t len_high) {
     off_t_ offset = ((qword_t) offset_high << 32) | offset_low;
     off_t_ len = ((qword_t) len_high << 32) | len_low;
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     struct statbuf statbuf;
@@ -1302,7 +1302,7 @@ dword_t sys_rmdir(addr_t path_addr) {
 }
 
 dword_t sys_fsync(fd_t f) {
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
     int err = 0;
@@ -1317,10 +1317,10 @@ dword_t sys_sendfile(fd_t out_fd, fd_t in_fd, addr_t offset_addr, dword_t count)
 }
 dword_t sys_sendfile64(fd_t out_fd, fd_t in_fd, addr_t offset_addr, dword_t count) {
     STRACE("sendfile64(%d, %d, 0x%x, %d)", out_fd, in_fd, offset_addr, count);
-    struct fd *in = f_get(in_fd);
+    FD_HELD in = f_get_retained(in_fd);
     if (in == NULL)
         return _EBADF;
-    struct fd *out = f_get(out_fd);
+    FD_HELD out = f_get_retained(out_fd);
     if (out == NULL)
         return _EBADF;
     if (!in->ops->read && !in->ops->pread)
@@ -1385,10 +1385,10 @@ dword_t sys_copy_file_range(fd_t in_fd, addr_t in_off_addr, fd_t out_fd,
     STRACE("copy_file_range(%d, 0x%x, %d, 0x%x, %d, %d)", in_fd, in_off_addr, out_fd, out_off_addr, len, flags);
     if (flags != 0)
         return _EINVAL;
-    struct fd *in = f_get(in_fd);
+    FD_HELD in = f_get_retained(in_fd);
     if (in == NULL)
         return _EBADF;
-    struct fd *out = f_get(out_fd);
+    FD_HELD out = f_get_retained(out_fd);
     if (out == NULL)
         return _EBADF;
     if (!in->ops->read && !in->ops->pread)
@@ -1483,7 +1483,7 @@ dword_t sys_fadvise64(fd_t f, uint64_t offset, uint64_t len, dword_t advice) {
     STRACE("fadvise64(%d, %llu, %llu, %d)", f, offset, len, advice);
 
     // Validate file descriptor
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
 
@@ -1528,7 +1528,7 @@ dword_t sys_fadvise64(fd_t f, dword_t offset_low, dword_t offset_high,
 
     STRACE("fadvise64(%d, %llu, %llu, %d)", f, offset, len, advice);
 
-    struct fd *fd = f_get(f);
+    FD_HELD fd = f_get_retained(f);
     if (fd == NULL)
         return _EBADF;
 

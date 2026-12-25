@@ -112,10 +112,10 @@ void mount_release(struct mount *mount) {
     unlock(&mounts_lock);
 }
 
-int do_mount(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags) {
+static struct mount *mount_make(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags) {
     struct mount *new_mount = malloc(sizeof(struct mount));
     if (new_mount == NULL)
-        return _ENOMEM;
+        return ERR_PTR(_ENOMEM);
     new_mount->point = strdup(point);
     new_mount->source = strdup(source);
     new_mount->info = strdup(info);
@@ -123,18 +123,24 @@ int do_mount(const struct fs_ops *fs, const char *source, const char *point, con
     new_mount->fs = fs;
     new_mount->data = NULL;
     new_mount->refcount = 0;
-    new_mount->container = 0;
+    new_mount->container = current != NULL ? current->container : 0;
     new_mount->shown = NULL;
     if (fs->mount) {
         int err = fs->mount(new_mount);
         if (err < 0) {
             free((void *) new_mount->point);
             free((void *) new_mount->source);
+            free((void *) new_mount->info);
+            free((void *) new_mount->shown);
             free(new_mount);
-            return err;
+            return ERR_PTR(err);
         }
     }
+    return new_mount;
+}
 
+// Hold mounts_lock.
+static void mount_add(struct mount *new_mount) {
     // the list must stay in descending order of mount point length
     struct mount *mount;
     list_for_each_entry(&mounts, mount, mounts) {
@@ -146,7 +152,13 @@ int do_mount(const struct fs_ops *fs, const char *source, const char *point, con
 
     // Invalidate all mount caches
     global_mount_version++;
+}
 
+int do_mount(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags) {
+    struct mount *mount = mount_make(fs, source, point, info, flags);
+    if (IS_ERR(mount))
+        return PTR_ERR(mount);
+    mount_add(mount);
     return 0;
 }
 
@@ -199,10 +211,8 @@ bool mount_param_flag(const char *info, const char *flag) {
 // How the times of reading are kept: the host does as it does.
 #define MS_TIMES (1 << 10 | 1 << 11 | 1 << 21 | 1 << 24 | 1 << 25)
 
-int (*mount_handle_hook)(const char *source, const char *point, int flags);
-
-// A container mounts only what the host gave it, by its name there ("indium"): "real" would show it any folder of the host's.
-// And what the host mounted in it is not its to take away.
+// A container mounts only what is made for it (FS_USERNS_MOUNT_): "real" would show it any folder of the host's. And what the
+// host mounted in it is not its to take away.
 dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword_t flags, addr_t data_addr) {
     if (current->container != 0 && !superuser())
         return _EPERM;
@@ -222,11 +232,7 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
         return _EFAULT;
     STRACE("mount(\"%s\", \"%s\", \"%s\", %#x, \"%s\")", source, point_raw, type, flags, data_addr != 0 ? data : NULL);
 
-    bool is_handle = strcmp(type, "indium") == 0 && mount_handle_hook != NULL;
-    if (current->container != 0 && !is_handle)
-        return _EPERM;
-    if (is_handle)
-        flags &= ~MS_TIMES;
+    flags &= ~MS_TIMES;
     if (flags & ~MS_SUPPORTED) {
         FIXME("missing mount flags %#x", flags & ~MS_SUPPORTED);
         return _EINVAL;
@@ -239,7 +245,9 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
             break;
         }
     }
-    if (fs == NULL && !is_handle)
+    if (current->container != 0 && (fs == NULL || !(fs->flags & FS_USERNS_MOUNT_)))
+        return _EPERM;
+    if (fs == NULL)
         return _EINVAL;
 
     struct statbuf stat;
@@ -253,13 +261,15 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
     err = path_normalize(AT_PWD, point_raw, point, N_SYMLINK_FOLLOW);
     if (err < 0)
         return err;
-    if (is_handle)
-        return mount_handle_hook(source, point, flags & MS_FLAGS);
 
+    // Making it may take long (it asks the user for a folder, say): until then all others find their files.
+    struct mount *mount = mount_make(fs, source, point, data_addr != 0 ? data : "", flags & MS_FLAGS);
+    if (IS_ERR(mount))
+        return PTR_ERR(mount);
     lock(&mounts_lock);
-    err = do_mount(fs, source, point, data, flags & MS_FLAGS);
+    mount_add(mount);
     unlock(&mounts_lock);
-    return err;
+    return 0;
 }
 
 #define UMOUNT_NOFOLLOW_ 8

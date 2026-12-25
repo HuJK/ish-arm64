@@ -14,6 +14,9 @@
 #if __APPLE__
     adrp x8, NAME(ish_host_sha512)@PAGE
     ldrb w8, [x8, NAME(ish_host_sha512)@PAGEOFF]
+#elif defined(_WIN32)
+    adrp x8, NAME(ish_host_sha512)
+    ldrb w8, [x8, :lo12:NAME(ish_host_sha512)]
 #else
     adrp x8, :got:NAME(ish_host_sha512)
     ldr x8, [x8, :got_lo12:NAME(ish_host_sha512)]

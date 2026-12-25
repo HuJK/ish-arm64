@@ -5,7 +5,6 @@
 #include "fs/tty.h"
 #include "fs/dyndev.h"
 #include "fs/devices.h"
-#include "fs/video.h"
 #include "fs/vsock.h"
 
 struct dev_ops *block_devs[256] = {
@@ -16,13 +15,14 @@ struct dev_ops *char_devs[256] = {
     [TTY_CONSOLE_MAJOR] = &tty_dev,
     [TTY_ALTERNATE_MAJOR] = &tty_dev,
     [MISC_MAJOR] = &vsock_dev,
-    [VIDEO_MAJOR] = &video_dev,
     [TTY_PSEUDO_MASTER_MAJOR] = &tty_dev,
     [TTY_PSEUDO_SLAVE_MAJOR] = &tty_dev,
     [DYN_DEV_MAJOR] = &dyn_dev_char,
 };
 
 int dev_open(int major, int minor, int type, struct fd *fd) {
+    if (major < 0 || major >= 256)
+        return _ENXIO;
     struct dev_ops *dev = (type == DEV_BLOCK ? block_devs : char_devs)[major];
     if (dev == NULL)
         return _ENXIO;

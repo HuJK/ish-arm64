@@ -6,9 +6,11 @@
 #define HOST_CONTEXT_AARCH64_H
 
 #include <signal.h>   // ucontext_t on Darwin (its <ucontext.h> wants _XOPEN_SOURCE)
+#include <stdbool.h>
 #include <stdint.h>
 
-#if defined(__linux__) && defined(__aarch64__)
+// On Windows it is platform/nt's own, filled from the exception (platform/nt/memory.c).
+#if defined(__linux__) && defined(__aarch64__) && !defined(_WIN32)
 #include <ucontext.h>
 #include <asm/sigcontext.h>
 #endif
@@ -67,6 +69,8 @@ static inline void host_ctx_aarch64_set_sp(ucontext_t *uc, uint64_t sp) {
 static inline uint64_t host_ctx_aarch64_esr(const ucontext_t *uc) {
 #if defined(__APPLE__)
     return uc->uc_mcontext->__es.__esr;
+#elif defined(_WIN32)
+    return uc->uc_mcontext.esr;
 #else
     const char *ptr = (const char *) uc->uc_mcontext.__reserved;
     size_t remaining = sizeof(uc->uc_mcontext.__reserved);
@@ -84,6 +88,9 @@ static inline uint64_t host_ctx_aarch64_esr(const ucontext_t *uc) {
     return 0;
 #endif
 }
+
+// Whether a data abort is an access that was not aligned, not one to a page that is not there. On Darwin si_code does not say.
+static inline bool host_ctx_aarch64_is_alignment(const ucontext_t *uc) { return (host_ctx_aarch64_esr(uc) & 0x3f) == 0x21; }
 
 #endif // __aarch64__
 
