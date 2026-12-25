@@ -21,10 +21,12 @@ foreach channel : log_on + log_off
     endif
 endforeach
 add_project_arguments('-DLOG_HANDLER_' + get_option('log_handler').to_upper() + '=1', language: 'c')
-add_project_arguments('-DENGINE_' + get_option('engine').to_upper() + '=1', language: 'c')
+# The headers mean something else without these: who links libish has to have them, too.
+ish_args = ['-DENGINE_' + get_option('engine').to_upper() + '=1']
 
 guest_arch = get_option('guest_arch')
-add_project_arguments('-DGUEST_' + guest_arch.to_upper() + '=1', language: 'c')
+ish_args += '-DGUEST_' + guest_arch.to_upper() + '=1'
+add_project_arguments(ish_args, language: 'c')
 
 if get_option('no_crlf')
     add_project_arguments('-DNO_CRLF', language: 'c')
@@ -60,8 +62,10 @@ platform_name = host_machine.system() == 'android' ? 'linux' : host_machine.syst
 if host_machine.system() == 'windows'
     # platform/nt gives every source here the names of a Linux libc: see its abi.h.
     nt = meson.current_source_dir() / 'platform/nt'
-    add_project_arguments('-include', nt / 'posix.h', '-I' + nt / 'include', '-I' + meson.current_source_dir(),
-        '-mno-ms-bitfields', language: 'c')
+    nt_args = ['-include', nt / 'posix.h', '-I' + nt / 'include', '-I' + meson.current_source_dir(),
+        '-mno-ms-bitfields']
+    ish_args += nt_args
+    add_project_arguments(nt_args, language: 'c')
 endif
 
 threads = dependency('threads')
@@ -90,7 +94,7 @@ includes += vdso_inc
 
 offsets = custom_target('offsets',
     output: 'cpu-offsets.h', input: 'asbestos/offsets.c', depfile: 'cpu-offsets.h.d',
-    command: [find_program('tools/staticdefine.sh'), '@OUTDIR@/compile_commands.json', '@INPUT@', '@OUTPUT@', '@DEPFILE@'])
+    command: [find_program('tools/staticdefine.sh'), meson.global_build_root() / 'compile_commands.json', '@INPUT@', '@OUTPUT@', '@DEPFILE@'])
 
 # Common emu sources
 emu_src = [
@@ -1793,6 +1797,9 @@ if get_option('kernel') == 'ish'
         'fs/fake.c',
         'fs/fake-links.c',
         'fs/fifo.c',
+        'fs/erofs.c',
+        'fs/dbfs.c',
+        'fs/overlay.c',
         'fs/netfs.c',
 
         'fs/proc.c',
@@ -1811,6 +1818,7 @@ if get_option('kernel') == 'ish'
         'fs/vsock.c',
         'fs/pipe.c',
         'fs/sockrestart.c',
+        'fs/sockrules.c',
         'fs/lock.c',
 
         'fs/dev.c',
@@ -1837,7 +1845,9 @@ if get_option('kernel') == 'ish'
 
     libish = library('ish', src,
         include_directories: includes)
+    # For an app that embeds it: subproject('ish').get_variable('ish')
     ish = declare_dependency(
+        compile_args: ish_args,
         link_with: [libish, libish_emu, libfakefs],
         # cpu-offsets.h is generated, and main.c includes it: every target
         # using ish waits for it before compiling (else a fresh build dir can

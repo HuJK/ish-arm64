@@ -11,7 +11,9 @@ one() {
     if ! "$cc" -static -O1 -pthread -w -o "$root/tmp/$name" "$here/$name.c" $extra > "$out/$name" 2>&1; then
         echo "BUILD  $name"; return
     fi
-    timeout -k 2 "${LIMIT:-60}" "$ish" -r "$root" "/tmp/$name" > "$out/$name" 2>&1
+    local options=()
+    [ "$name" != regress_sock_rules ] || options=(-p '+127.0.0.1:47001,-127.0.0.1:47002,-[::1],+127.0.0.0/30,-127.0.0.0/8:47003,-*:47004')
+    timeout -k 2 "${LIMIT:-60}" "$ish" ${options[@]+"${options[@]}"} -r "$root" "/tmp/$name" > "$out/$name" 2>&1
     local rc=$?; [ $rc = 0 ] && ! grep -aqE "[^0-9][1-9][0-9]* failed" "$out/$name" && echo "ok     $name  $(grep -aoE '[0-9]+ passed[^)]*' "$out/$name" | tail -1)" ||
         echo "FAIL   $name rc=$rc  $(grep -aE '[0-9]+ passed|FAIL|fail' "$out/$name" | tail -1 | cut -c1-110)"
     rm -f "$root/tmp/$name"

@@ -222,6 +222,8 @@
 #define pthread_detach px_pthread_detach
 #undef pthread_self
 #define pthread_self px_pthread_self
+#undef pthread_equal
+#define pthread_equal(a, b) ((a) == (b))
 #undef pthread_kill
 #define pthread_kill px_pthread_kill
 #undef pthread_setname_np

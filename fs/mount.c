@@ -2,19 +2,28 @@
 #include <sys/stat.h>
 #include "kernel/calls.h"
 #include "kernel/fs.h"
+#include "fs/dev.h"
 #include "fs/path.h"
 #include "fs/real.h"
 #include "fs/netfs.h"
 
-#define MAX_FILESYSTEMS 10
+#define MAX_FILESYSTEMS 16
 static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
     &realfs,
     &procfs,
     &devptsfs,
     &tmpfs,
+    &erofs,
+    &dbfs,
+    &overlay,
     // [T-netfs-host-call] Registered always, used only when the host mounts one.
     &netfs,
 };
+
+dev_t_ mount_new_dev(void) {
+    static _Atomic int number = 40;
+    return dev_make(0, number++);
+}
 
 void fs_register(const struct fs_ops *fs) {
     for (unsigned i = 0; i < MAX_FILESYSTEMS; i++) {
@@ -112,7 +121,7 @@ void mount_release(struct mount *mount) {
     unlock(&mounts_lock);
 }
 
-static struct mount *mount_make(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags) {
+struct mount *mount_make(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags) {
     struct mount *new_mount = malloc(sizeof(struct mount));
     if (new_mount == NULL)
         return ERR_PTR(_ENOMEM);
@@ -140,7 +149,7 @@ static struct mount *mount_make(const struct fs_ops *fs, const char *source, con
 }
 
 // Hold mounts_lock.
-static void mount_add(struct mount *new_mount) {
+void mount_add(struct mount *new_mount) {
     // the list must stay in descending order of mount point length
     struct mount *mount;
     list_for_each_entry(&mounts, mount, mounts) {

@@ -12,7 +12,7 @@ struct fd *fd_create(const struct fd_ops *ops) {
     struct fd *fd = malloc(sizeof(struct fd));
     if (fd == NULL)
         return NULL;
-    *fd = (struct fd) {};
+    *fd = (struct fd) {.real_fd = -1};
     fd->ops = ops;
     fd->refcount = 1;
     fd->flags = 0;

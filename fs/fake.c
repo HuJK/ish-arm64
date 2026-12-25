@@ -748,7 +748,8 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     if (is_under_readonly_bind_mount(path))
         return _EROFS;
     mode_t_ real_mode = 0666;
-    if (S_ISBLK(mode) || S_ISCHR(mode) || S_ISSOCK(mode))
+    // A named pipe is only a name, too: fs/fifo.h.
+    if (S_ISBLK(mode) || S_ISCHR(mode) || S_ISSOCK(mode) || S_ISFIFO(mode))
         real_mode |= S_IFREG;
     else
         real_mode |= mode & S_IFMT;
@@ -764,10 +765,11 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     stat.rdev = 0;
     if (S_ISBLK(mode) || S_ISCHR(mode))
         stat.rdev = dev;
-    if (path_get_inode(fs, path) == 0)
+    err = path_get_inode(fs, path) != 0 ? _EEXIST : 0;
+    if (err == 0)
         path_create(fs, path, &stat);
     db_commit(fs);
-    return 0;
+    return err;
 }
 
 static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fake_stat) {

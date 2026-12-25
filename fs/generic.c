@@ -4,6 +4,7 @@
 
 #include "kernel/fs.h"
 #include "fs/fd.h"
+#include "fs/fifo.h"
 #include "fs/inode.h"
 #include "fs/path.h"
 #include "fs/dev.h"
@@ -145,6 +146,11 @@ struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mo
         else
             type = DEV_CHAR;
         err = dev_open(dev_major(stat.rdev), dev_minor(stat.rdev), type, fd);
+        if (err < 0)
+            goto error;
+    }
+    if (S_ISFIFO(fd->type)) {
+        err = fifo_open(fd, flags);
         if (err < 0)
             goto error;
     }

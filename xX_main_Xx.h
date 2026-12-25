@@ -10,6 +10,7 @@
 #include "fs/dev.h"
 #include "fs/path.h"
 #include "fs/real.h"
+#include "fs/sockrules.h"
 #include "kernel/native_offload.h"
 #include "kernel/calls.h"
 #ifdef __APPLE__
@@ -58,7 +59,7 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
     const char *workdir = NULL;
     const struct fs_ops *fs = &realfs;
     const char *console = "/dev/tty1";
-    while ((opt = getopt(argc, argv, "+r:f:d:c:n:")) != -1) {
+    while ((opt = getopt(argc, argv, "+r:f:d:c:n:p:")) != -1) {
         switch (opt) {
             case 'r':
             case 'f':
@@ -76,6 +77,14 @@ static inline int xX_main_Xx(int argc, char *const argv[], const char *envp) {
                 if (native_offload_add(optarg) < 0)
                     fprintf(stderr, "warning: ignoring -n %s\n", optarg);
                 break;
+            case 'p': {
+                const char *wrong;
+                if (sock_rules_set(optarg, &wrong) < 0) {
+                    fprintf(stderr, "-p: not a rule: %s\n", wrong);
+                    exit(1);
+                }
+                break;
+            }
         }
     }
 

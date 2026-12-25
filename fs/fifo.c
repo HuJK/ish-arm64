@@ -1,8 +1,10 @@
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "debug.h"
 #include "fs/fd.h"
 #include "fs/fifo.h"
+#include "fs/inode.h"
 #include "fs/poll.h"
 #include "kernel/errno.h"
 #include "kernel/fs.h"
@@ -36,7 +38,9 @@ struct end {
     unsigned seen;              // `writes` when it was opened without a writer: nobody has hung up on it yet
 };
 
-struct fifo *fifo_new(void) {
+static const struct fd_ops fifo_fdops;
+
+static struct fifo *fifo_new(void) {
     struct fifo *fifo = malloc(sizeof(struct fifo));
     if (fifo == NULL)
         return NULL;
@@ -83,9 +87,16 @@ static void leave(struct end *end) {
     free(end);
 }
 
-int fifo_open(struct fifo *fifo, struct fd *fd, int flags) {
-    fd->data = NULL;
-    struct end *end = malloc(sizeof(struct end));
+int fifo_open(struct fd *fd, int flags) {
+    struct stat host;
+    if (flags & O_PATH_ || (fd->real_fd >= 0 && fstat(fd->real_fd, &host) == 0 && S_ISFIFO(host.st_mode)))
+        return 0;
+    lock(&fd->inode->lock);
+    if (fd->inode->fifo == NULL)
+        fd->inode->fifo = fifo_new();
+    struct fifo *fifo = fd->inode->fifo;
+    unlock(&fd->inode->lock);
+    struct end *end = fifo == NULL ? NULL : malloc(sizeof(struct end));
     if (end == NULL)
         return _ENOMEM;
     bool waits = !(flags & O_NONBLOCK_);
@@ -131,15 +142,13 @@ int fifo_open(struct fifo *fifo, struct fd *fd, int flags) {
     return 0;
 }
 
-void fifo_close(struct fd *fd) {
-    struct end *end = fd->ops == &fifo_fdops ? fd->data : NULL;
-    if (end == NULL)
-        return;
+static int fifo_close(struct fd *fd) {
+    struct end *end = fd->data;
     lock(&end->fifo->ends_lock);
     list_remove(&end->ends);
     unlock(&end->fifo->ends_lock);
-    fd->data = NULL;
     leave(end);
+    return 0;
 }
 
 static ssize_t fifo_read(struct fd *fd, void *buf, size_t size) {
@@ -242,7 +251,8 @@ static int fifo_ioctl(struct fd *fd, int cmd, void *arg) {
     return 0;
 }
 
-const struct fd_ops fifo_fdops = {
+static const struct fd_ops fifo_fdops = {
+    .close = fifo_close,
     .read = fifo_read,
     .write = fifo_write,
     .pread = fifo_pread,
