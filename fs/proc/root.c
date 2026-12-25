@@ -133,6 +133,7 @@ int proc_show_container_mounts(struct proc_data *buf, bool with_ids) {
             continue;
         const char *name = mount->fs->name, *point = mount->point[len] != '\0' ? mount->point + len : "/";
         const char *access = mount->flags & MS_READONLY_ ? "ro" : "rw", *info = mount->info;
+        const char *source = mount->shown != NULL ? mount->shown : name;
         if (with_ids) {
             struct statbuf stat = {};
             if (mount->fs->stat != NULL && mount->fs != &procfs)
@@ -140,9 +141,9 @@ int proc_show_container_mounts(struct proc_data *buf, bool with_ids) {
             bool is_root = mount->point[len] == '\0';
             proc_printf(buf, "%d %d %d:%d / ", is_root ? 1 : ++id, is_root ? 0 : 1, dev_major(stat.dev), dev_minor(stat.dev));
             proc_print_escaped(buf, point);
-            proc_printf(buf, " %s - %s %s %s%s%s\n", access, name, name, access, *info ? "," : "", info);
+            proc_printf(buf, " %s - %s %s %s%s%s\n", access, name, source, access, *info ? "," : "", info);
         } else {
-            proc_printf(buf, "%s ", name);
+            proc_printf(buf, "%s ", source);
             proc_print_escaped(buf, point);
             proc_printf(buf, " %s %s%s%s 0 0\n", name, access, *info ? "," : "", info);
         }

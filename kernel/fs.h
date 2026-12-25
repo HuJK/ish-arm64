@@ -83,6 +83,9 @@ struct mount {
     const struct fs_ops *fs;
     unsigned refcount;
     struct list mounts;
+    // The container that mounted it (task->container), and what it named as the source; 0 and NULL: the host did.
+    int container;
+    const char *shown;
 
     int root_fd;
     union {
@@ -178,6 +181,11 @@ struct fs_ops {
 };
 
 struct mount *find_mount_and_trim_path(char *path);
+
+// The one type a host's container may mount itself, "indium": `source` names something the host gave it, never a path of the
+// host's. Set by the embedding app before anything runs; `point` is normalized, and a folder. It mounts, and sets
+// `container` and `shown`.
+extern int (*mount_handle_hook)(const char *source, const char *point, int flags);
 
 // adhoc fs
 struct fd *adhoc_fd_create(const struct fd_ops *ops);

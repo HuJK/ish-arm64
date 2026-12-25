@@ -123,6 +123,8 @@ int do_mount(const struct fs_ops *fs, const char *source, const char *point, con
     new_mount->fs = fs;
     new_mount->data = NULL;
     new_mount->refcount = 0;
+    new_mount->container = 0;
+    new_mount->shown = NULL;
     if (fs->mount) {
         int err = fs->mount(new_mount);
         if (err < 0) {
@@ -157,6 +159,7 @@ int mount_remove(struct mount *mount) {
     list_remove(&mount->mounts);
     path_cache_invalidate();
     free((void *) mount->info);
+    free((void *) mount->shown);
     free((void *) mount->source);
     free((void *) mount->point);
     free(mount);
@@ -167,18 +170,18 @@ int mount_remove(struct mount *mount) {
     return 0;
 }
 
-int do_umount(const char *point) {
+static struct mount *mounted_at(const char *point) {
     struct mount *mount;
-    bool found = false;
     list_for_each_entry(&mounts, mount, mounts) {
-        if (strcmp(point, mount->point) == 0) {
-            found = true;
-            break;
-        }
+        if (strcmp(point, mount->point) == 0)
+            return mount;
     }
-    if (!found)
-        return _EINVAL;
-    return mount_remove(mount);
+    return NULL;
+}
+
+int do_umount(const char *point) {
+    struct mount *mount = mounted_at(point);
+    return mount == NULL ? _EINVAL : mount_remove(mount);
 }
 
 // FIXME: this is shit
@@ -193,11 +196,15 @@ bool mount_param_flag(const char *info, const char *flag) {
 
 #define MS_SUPPORTED (MS_READONLY_|MS_NOSUID_|MS_NODEV_|MS_NOEXEC_|MS_SILENT_)
 #define MS_FLAGS (MS_READONLY_|MS_NOSUID_|MS_NODEV_|MS_NOEXEC_)
+// How the times of reading are kept: the host does as it does.
+#define MS_TIMES (1 << 10 | 1 << 11 | 1 << 21 | 1 << 24 | 1 << 25)
 
-// Mounts are the host's: "real" would show a container any folder of the host's, and what the host
-// mounted in it is not its to take away.
+int (*mount_handle_hook)(const char *source, const char *point, int flags);
+
+// A container mounts only what the host gave it, by its name there ("indium"): "real" would show it any folder of the host's.
+// And what the host mounted in it is not its to take away.
 dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword_t flags, addr_t data_addr) {
-    if (current->container != 0)
+    if (current->container != 0 && !superuser())
         return _EPERM;
     char source[MAX_PATH];
     if (user_read_string(source_addr, source, sizeof(source)))
@@ -215,6 +222,11 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
         return _EFAULT;
     STRACE("mount(\"%s\", \"%s\", \"%s\", %#x, \"%s\")", source, point_raw, type, flags, data_addr != 0 ? data : NULL);
 
+    bool is_handle = strcmp(type, "indium") == 0 && mount_handle_hook != NULL;
+    if (current->container != 0 && !is_handle)
+        return _EPERM;
+    if (is_handle)
+        flags &= ~MS_TIMES;
     if (flags & ~MS_SUPPORTED) {
         FIXME("missing mount flags %#x", flags & ~MS_SUPPORTED);
         return _EINVAL;
@@ -227,7 +239,7 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
             break;
         }
     }
-    if (fs == NULL)
+    if (fs == NULL && !is_handle)
         return _EINVAL;
 
     struct statbuf stat;
@@ -241,6 +253,8 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
     err = path_normalize(AT_PWD, point_raw, point, N_SYMLINK_FOLLOW);
     if (err < 0)
         return err;
+    if (is_handle)
+        return mount_handle_hook(source, point, flags & MS_FLAGS);
 
     lock(&mounts_lock);
     err = do_mount(fs, source, point, data, flags & MS_FLAGS);
@@ -251,7 +265,7 @@ dword_t sys_mount(addr_t source_addr, addr_t point_addr, addr_t type_addr, dword
 #define UMOUNT_NOFOLLOW_ 8
 
 dword_t sys_umount2(addr_t target_addr, dword_t flags) {
-    if (current->container != 0)
+    if (current->container != 0 && !superuser())
         return _EPERM;
     char target_raw[MAX_PATH];
     if (user_read_string(target_addr, target_raw, sizeof(target_raw)))
@@ -263,7 +277,8 @@ dword_t sys_umount2(addr_t target_addr, dword_t flags) {
         return err;
 
     lock(&mounts_lock);
-    err = do_umount(target);
+    struct mount *mount = mounted_at(target);
+    err = mount != NULL && mount->container != current->container ? _EPERM : do_umount(target);
     unlock(&mounts_lock);
     return err;
 }
